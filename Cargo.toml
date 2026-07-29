@@ -1,0 +1,12 @@
+[package]
+name = "the-way-in"
+version = "0.1.0"
+edition = "2024"
+description = "Rust clients for fansubbing websites"
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+thiserror = "2"
+wasmi = "0.31"
+
