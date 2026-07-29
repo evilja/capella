@@ -50,6 +50,76 @@ ACIX_TOKEN=... ANIMECIX_EMAIL=... ANIMECIX_PASSWORD=... \
   cargo run --example animecix_probe
 ```
 
+## AniSub client
+
+`anisub::AniSub` ports Pandora's AniSub integration. It searches the public
+anime catalog, resolves title matches to AniList media IDs, and uploads ZIP
+archives containing ASS subtitles with AniSub's authenticated multipart
+contract.
+
+```rust,no_run
+use capella::anisub::{AniSub, DEFAULT_FPS};
+
+# async fn upload(zip_bytes: Vec<u8>) -> Result<(), capella::anisub::Error> {
+let client = AniSub::new(std::env::var("ANISUB_TOKEN").unwrap())?;
+let anime = client
+    .resolve_anilist("Sousou no Frieren")
+    .await?
+    .expect("AniSub catalog match");
+let uploaded = client
+    .upload_subtitle(
+        zip_bytes,
+        "frieren-07.zip",
+        anime.media_id,
+        "Frieren - 07",
+        7,
+        "Translator",
+        DEFAULT_FPS,
+    )
+    .await?;
+println!("{}: {}", uploaded.subtitle_id, uploaded.filename);
+# Ok(())
+# }
+```
+
+## Hyperkira client
+
+`hyperkira::AkiraClient` is the typed Hyperkira/Akira REST client from Pandora.
+It covers public settings, authentication, catalogs, ratings, comments,
+history, and watchlists, plus administrative anime/episode publishing, crew,
+announcements, moderation, invite codes, webhooks, and API keys. Construct it
+with the deployment origin; Capella normalizes the URL to its `/api` base.
+
+```rust,no_run
+use capella::hyperkira::{AkiraClient, EpisodeCreate};
+
+# async fn publish() -> Result<(), capella::hyperkira::AkiraError> {
+let client = AkiraClient::with_bearer(
+    "https://akira.example",
+    std::env::var("AKIRA_TOKEN").unwrap(),
+)?;
+let response = client
+    .create_episode(
+        "sousou-no-frieren",
+        &EpisodeCreate {
+            episode_number: 7.0,
+            title: Some("Like a Fairy Tale".to_owned()),
+            player_embed_url: Some("https://video.example/embed/7".to_owned()),
+            goindex_url: None,
+            comments_enabled: true,
+            released_at: None,
+            links: Vec::new(),
+            staff_credits: Vec::new(),
+            source: "admin".to_owned(),
+            skip_webhook: false,
+        },
+    )
+    .await?;
+println!("duplicate release: {}", response.duplicate_release);
+# Ok(())
+# }
+```
+
 ## Anizm client
 
 `anizm::AnizmClient` implements Anizm's Laravel website/session contract rather
@@ -229,3 +299,8 @@ let token = capella::vanp::gateway_token(session_id)?;
 ```
 
 The bundled module is the `osc.wasm` deployed by OpenAnime on 2026-07-29.
+
+## License
+
+Capella is licensed under the GNU General Public License, version 3 or later.
+See [LICENSE](LICENSE) for the full license text.

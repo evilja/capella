@@ -57,6 +57,8 @@ cp "$ROOT/bindings/node/index.js" "$DIST/js/index.js"
 cp "$ROOT/bindings/node/index.d.ts" "$DIST/js/index.d.ts"
 cp "$ROOT/bindings/node/package.json" "$DIST/js/package.json"
 cp "$ROOT/bindings/c/README.md" "$DIST/c/README.md"
+cp "$ROOT/LICENSE" "$DIST/c/LICENSE"
+cp "$ROOT/LICENSE" "$DIST/js/LICENSE"
 
 node - "$DIST/js" <<'NODE'
 const binding = require(process.argv[2])
