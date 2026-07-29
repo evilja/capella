@@ -1,0 +1,17 @@
+{
+  "name": "@capella-rs/native",
+  "version": "0.1.0",
+  "description": "Native Node.js bindings for Capella",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "capella.node",
+    "index.js",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

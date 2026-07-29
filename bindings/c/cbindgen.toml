@@ -1,0 +1,64 @@
+language = "C"
+include_guard = "CAPELLA_H"
+pragma_once = true
+documentation = true
+cpp_compat = true
+usize_is_size_t = true
+
+[parse]
+parse_deps = false
+
+[export]
+include = [
+  "CapellaClient",
+  "CapellaClientResult",
+  "CapellaAnimeciXClient",
+  "CapellaAnimeciXClientResult",
+  "CapellaAnizmClient",
+  "CapellaAnizmClientResult",
+  "CapellaResult",
+  "capella_version",
+  "capella_gateway_token",
+  "capella_client_new",
+  "capella_client_free",
+  "capella_client_authenticate",
+  "capella_client_search",
+  "capella_client_public_fansubs",
+  "capella_client_available_fansubs",
+  "capella_client_current_user",
+  "capella_client_fansub",
+  "capella_client_create_fansub",
+  "capella_client_update_fansub",
+  "capella_client_fansub_members",
+  "capella_client_add_fansub_member",
+  "capella_client_update_fansub_member_role",
+  "capella_client_remove_fansub_member",
+  "capella_client_season",
+  "capella_client_episode",
+  "capella_client_resolve_mal_id",
+  "capella_client_publish_episode",
+  "capella_client_delete_episode_source",
+  "capella_client_upload_ass_subtitle",
+  "capella_client_ass_subtitle",
+  "capella_animecix_client_new",
+  "capella_animecix_client_free",
+  "capella_animecix_client_authenticate",
+  "capella_animecix_client_search",
+  "capella_animecix_client_resolve_mal_id",
+  "capella_animecix_client_translators",
+  "capella_animecix_client_import_tmdb",
+  "capella_animecix_client_publish_multishare",
+  "capella_animecix_client_publish_multiple",
+  "capella_anizm_client_new",
+  "capella_anizm_client_free",
+  "capella_anizm_client_authenticate",
+  "capella_anizm_client_search",
+  "capella_anizm_client_publishing_catalog",
+  "capella_anizm_client_episodes_for_anime",
+  "capella_anizm_client_translation_relations",
+  "capella_anizm_client_import_anime",
+  "capella_anizm_client_add_episode",
+  "capella_anizm_client_add_translation",
+  "capella_anizm_client_add_video",
+  "capella_string_free",
+]
