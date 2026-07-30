@@ -25,6 +25,12 @@ typedef struct CapellaAnizmClient CapellaAnizmClient;
 typedef struct CapellaClient CapellaClient;
 
 /**
+ * Opaque real-time connection and the Tokio runtime hosting its background
+ * WebSocket/Socket.IO/SSE task.
+ */
+typedef struct CapellaRealtime CapellaRealtime;
+
+/**
  * UTF-8 result returned by Capella C operations.
  */
 typedef struct CapellaResult {
@@ -52,6 +58,20 @@ typedef struct CapellaClientResult {
    */
   char *error;
 } CapellaClientResult;
+
+/**
+ * Result returned when constructing an opaque real-time connection.
+ */
+typedef struct CapellaRealtimeResult {
+  /**
+   * Non-null on success. Release with `capella_realtime_free`.
+   */
+  struct CapellaRealtime *connection;
+  /**
+   * Non-null on failure. Release with `capella_string_free`.
+   */
+  char *error;
+} CapellaRealtimeResult;
 
 /**
  * Result returned when constructing an opaque AnimeciX client.
@@ -131,6 +151,28 @@ void capella_client_free(struct CapellaClient *client);
  * valid for the duration of this call.
  */
 struct CapellaResult capella_client_authenticate(struct CapellaClient *client);
+
+/**
+ * Return the complete OpenAnime HTTP endpoint catalog as JSON.
+ *
+ * # Safety
+ *
+ * `client` must be a live client pointer for the duration of this call.
+ */
+struct CapellaResult capella_client_endpoints(struct CapellaClient *client);
+
+/**
+ * Execute any OpenAnime catalog endpoint. `options_json` is the camelCase
+ * JSON form of `EndpointOptions` and may be null for defaults.
+ *
+ * # Safety
+ *
+ * `client` and `endpoint` must be valid; a non-null `options_json` must be a
+ * valid NUL-terminated UTF-8 string for this call.
+ */
+struct CapellaResult capella_client_request(struct CapellaClient *client,
+                                            const char *endpoint,
+                                            const char *options_json);
 
 /**
  * Search OpenAnime. Returns a JSON array.
@@ -359,9 +401,86 @@ struct CapellaResult capella_client_ass_subtitle(struct CapellaClient *client,
                                                  const char *fansub_secure_name);
 
 /**
- * Create an AnimeciX client from a required bearer token and optional login
- * credentials. Email and password must either both be null or both be valid
- * strings.
+ * Open any streaming OpenAnime catalog endpoint as a real-time event handle.
+ *
+ * # Safety
+ *
+ * `client` and `endpoint` must be valid. `options_json` may be null.
+ */
+struct CapellaRealtimeResult capella_client_stream_endpoint(struct CapellaClient *client,
+                                                            const char *endpoint,
+                                                            const char *options_json);
+
+/**
+ * Connect OpenAnime's authenticated latest-episode WebSocket.
+ *
+ * # Safety
+ *
+ * `client` must be a live OpenAnime client pointer for this call.
+ */
+struct CapellaRealtimeResult capella_client_latest_episode_gateway(struct CapellaClient *client);
+
+/**
+ * Connect the OpenAnime Watch Together Socket.IO service.
+ *
+ * # Safety
+ *
+ * `client` must be a live OpenAnime client pointer for this call.
+ */
+struct CapellaRealtimeResult capella_client_watch_together(struct CapellaClient *client);
+
+/**
+ * Create and authenticate an OpenAnime Watch Together room.
+ *
+ * # Safety
+ *
+ * `client` and `anime_json` must be valid for this call.
+ */
+struct CapellaRealtimeResult capella_client_create_watch_together(struct CapellaClient *client,
+                                                                  const char *anime_json,
+                                                                  double timestamp);
+
+/**
+ * Join and authenticate an OpenAnime Watch Together room. `password` may be
+ * null.
+ *
+ * # Safety
+ *
+ * `client`, `room_code`, and `anime_json` must be valid. A non-null password
+ * must also be valid NUL-terminated UTF-8 for this call.
+ */
+struct CapellaRealtimeResult capella_client_join_watch_together(struct CapellaClient *client,
+                                                                const char *room_code,
+                                                                const char *password,
+                                                                const char *anime_json,
+                                                                double timestamp);
+
+/**
+ * Open OpenAnime's authenticated notification SSE stream.
+ *
+ * # Safety
+ *
+ * `client` must be a live OpenAnime client pointer for this call.
+ */
+struct CapellaRealtimeResult capella_client_notification_stream(struct CapellaClient *client);
+
+/**
+ * Open OpenAnime's streamed AI search. `challenge_token` may be null.
+ *
+ * # Safety
+ *
+ * `client`, `query`, and `mode` must be valid. A non-null challenge token
+ * must also be valid NUL-terminated UTF-8 for this call.
+ */
+struct CapellaRealtimeResult capella_client_ai_search_stream(struct CapellaClient *client,
+                                                             const char *query,
+                                                             const char *mode,
+                                                             const char *challenge_token);
+
+/**
+ * Create an AnimeciX client from an optional bearer token and optional login
+ * credentials. A null/empty token enables public or session-only use. Email
+ * and password must either both be null or both be valid strings.
  *
  * # Safety
  *
@@ -390,6 +509,47 @@ void capella_animecix_client_free(struct CapellaAnimeciXClient *client);
  * `client` must be a live AnimeciX client pointer for this call.
  */
 struct CapellaResult capella_animecix_client_authenticate(struct CapellaAnimeciXClient *client);
+
+/**
+ * Return the complete AnimeciX HTTP endpoint catalog as JSON.
+ *
+ * # Safety
+ *
+ * `client` must be live for this call.
+ */
+struct CapellaResult capella_animecix_client_endpoints(struct CapellaAnimeciXClient *client);
+
+/**
+ * Execute any AnimeciX catalog endpoint.
+ *
+ * # Safety
+ *
+ * `client` and `endpoint` must be valid. `options_json` may be null.
+ */
+struct CapellaResult capella_animecix_client_request(struct CapellaAnimeciXClient *client,
+                                                     const char *endpoint,
+                                                     const char *options_json);
+
+/**
+ * Connect and authenticate AnimeciX's live Socket.IO gateway.
+ *
+ * # Safety
+ *
+ * `client` must be live for this call.
+ */
+struct CapellaRealtimeResult capella_animecix_client_live_gateway(struct CapellaAnimeciXClient *client);
+
+/**
+ * Connect AnimeciX's gateway and join a live event. IDs are JSON scalars
+ * (for example `"123"` or `"\"mongo-id\""`).
+ *
+ * # Safety
+ *
+ * `client` and both ID strings must be valid for this call.
+ */
+struct CapellaRealtimeResult capella_animecix_client_join_live(struct CapellaAnimeciXClient *client,
+                                                               const char *event_id_json,
+                                                               const char *translator_id_json);
 
 /**
  * Search AnimeciX. Returns a JSON array of exact-resolution candidates.
@@ -466,11 +626,12 @@ struct CapellaResult capella_animecix_client_publish_multiple(struct CapellaAnim
                                                               const char *request_json);
 
 /**
- * Create an authenticated Anizm publishing client.
+ * Create an anonymous Anizm client when both arguments are null, or an
+ * authenticated client when both are valid strings.
  *
  * # Safety
  *
- * Both arguments must point to valid, NUL-terminated UTF-8 strings for the
+ * Every non-null argument must point to valid, NUL-terminated UTF-8 for the
  * duration of this call.
  */
 struct CapellaAnizmClientResult capella_anizm_client_new(const char *email, const char *password);
@@ -493,6 +654,26 @@ void capella_anizm_client_free(struct CapellaAnizmClient *client);
  * `client` must be a live Anizm client pointer for the duration of this call.
  */
 struct CapellaResult capella_anizm_client_authenticate(struct CapellaAnizmClient *client);
+
+/**
+ * Return the complete Anizm HTTP endpoint catalog as JSON.
+ *
+ * # Safety
+ *
+ * `client` must be live for this call.
+ */
+struct CapellaResult capella_anizm_client_endpoints(struct CapellaAnizmClient *client);
+
+/**
+ * Execute any Anizm catalog endpoint.
+ *
+ * # Safety
+ *
+ * `client` and `endpoint` must be valid. `options_json` may be null.
+ */
+struct CapellaResult capella_anizm_client_request(struct CapellaAnizmClient *client,
+                                                  const char *endpoint,
+                                                  const char *options_json);
 
 /**
  * Search Anizm and return a JSON search-page object. `page` is one-based.
@@ -588,6 +769,79 @@ struct CapellaResult capella_anizm_client_add_translation(struct CapellaAnizmCli
  */
 struct CapellaResult capella_anizm_client_add_video(struct CapellaAnizmClient *client,
                                                     const char *request_json);
+
+/**
+ * Receive one real-time event as JSON. Returns JSON `null` on timeout or
+ * clean close; `timeout_ms == 0` waits indefinitely.
+ *
+ * # Safety
+ *
+ * `connection` must be a live real-time handle for this call.
+ */
+struct CapellaResult capella_realtime_next(struct CapellaRealtime *connection, uint64_t timeout_ms);
+
+/**
+ * Emit a Socket.IO event. `args_json` is a JSON positional-argument array and
+ * may be null for no arguments.
+ *
+ * # Safety
+ *
+ * `connection` and `event` must be valid; `args_json` may be null.
+ */
+struct CapellaResult capella_realtime_emit(struct CapellaRealtime *connection,
+                                           const char *event,
+                                           const char *args_json);
+
+/**
+ * Send one raw JSON WebSocket frame.
+ *
+ * # Safety
+ *
+ * `connection` and `value_json` must be valid for this call.
+ */
+struct CapellaResult capella_realtime_send_json(struct CapellaRealtime *connection,
+                                                const char *value_json);
+
+/**
+ * Send one raw WebSocket text frame.
+ *
+ * # Safety
+ *
+ * `connection` and `text` must be valid for this call.
+ */
+struct CapellaResult capella_realtime_send_text(struct CapellaRealtime *connection,
+                                                const char *text);
+
+/**
+ * Send one raw binary WebSocket frame.
+ *
+ * # Safety
+ *
+ * `connection` must be live. If `length` is non-zero, `data` must point to at
+ * least `length` readable bytes for this call.
+ */
+struct CapellaResult capella_realtime_send_binary(struct CapellaRealtime *connection,
+                                                  const uint8_t *data,
+                                                  size_t length);
+
+/**
+ * Close a real-time connection.
+ *
+ * # Safety
+ *
+ * `connection` must be live for this call.
+ */
+struct CapellaResult capella_realtime_close(struct CapellaRealtime *connection);
+
+/**
+ * Release a real-time handle. Passing null is allowed.
+ *
+ * # Safety
+ *
+ * A non-null pointer must have been returned by a Capella real-time connect
+ * function and must not already have been freed.
+ */
+void capella_realtime_free(struct CapellaRealtime *connection);
 
 /**
  * Release a string returned in `CapellaResult` or either client-result type.

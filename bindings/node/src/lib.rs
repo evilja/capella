@@ -21,6 +21,80 @@ use napi::{Error, Result};
 use napi_derive::napi;
 
 #[napi(object)]
+pub struct JsEndpointSpec {
+    pub key: String,
+    pub method: String,
+    pub path: String,
+    pub auth: String,
+    pub request: String,
+    pub response: String,
+    pub description: String,
+}
+
+/// Generic live event transport shared by the three native bindings.
+#[napi(js_name = "RealtimeConnection")]
+pub struct JsRealtimeConnection {
+    inner: capella::realtime::Connection,
+}
+
+#[napi]
+impl JsRealtimeConnection {
+    #[napi(getter)]
+    pub fn transport(&self) -> String {
+        enum_name(self.inner.transport())
+    }
+
+    /// Return one event as JSON. `undefined` means timeout or clean close.
+    #[napi]
+    pub async fn next(&self, timeout_ms: Option<u32>) -> Result<Option<String>> {
+        let event = if let Some(timeout_ms) = timeout_ms {
+            self.inner
+                .next_timeout(std::time::Duration::from_millis(timeout_ms as u64))
+                .await
+        } else {
+            self.inner.next().await
+        };
+        event
+            .map(|event| serde_json::to_string(&event).map_err(binding_error))
+            .transpose()
+    }
+
+    /// Emit a Socket.IO event. `argsJson` must be a JSON array of positional
+    /// arguments, or one non-array value for a single argument.
+    #[napi]
+    pub async fn emit(&self, event: String, args_json: Option<String>) -> Result<()> {
+        let args = json_args(args_json.as_deref())?;
+        self.inner.emit(&event, &args).await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn send_json(&self, value_json: String) -> Result<()> {
+        let value = serde_json::from_str(&value_json)
+            .map_err(|error| Error::from_reason(format!("invalid JSON: {error}")))?;
+        self.inner.send_json(&value).await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn send_text(&self, text: String) -> Result<()> {
+        self.inner.send_text(text).await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn send_binary_base64(&self, data_base64: String) -> Result<()> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64)
+            .map_err(|error| Error::from_reason(format!("invalid Base64: {error}")))?;
+        self.inner.send_binary(bytes).await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn close(&self) -> Result<()> {
+        self.inner.close().await.map_err(binding_error)
+    }
+}
+
+#[napi(object)]
 pub struct JsAnime {
     pub id: Option<String>,
     pub slug: String,
@@ -149,9 +223,13 @@ impl JsAnimeciXClient {
         email: Option<String>,
         password: Option<String>,
     ) -> Result<Self> {
-        let inner = match (email, password) {
-            (None, None) => AnimeciXClient::new(bearer_token),
-            (Some(email), Some(password)) => {
+        let inner = match (email, password, bearer_token.trim().is_empty()) {
+            (None, None, true) => AnimeciXClient::anonymous(),
+            (None, None, false) => AnimeciXClient::new(bearer_token),
+            (Some(email), Some(password), true) => {
+                AnimeciXClient::with_web_credentials(email, password)
+            }
+            (Some(email), Some(password), false) => {
                 AnimeciXClient::with_credentials(bearer_token, email, password)
             }
             _ => {
@@ -167,6 +245,52 @@ impl JsAnimeciXClient {
     #[napi]
     pub async fn authenticate(&self) -> Result<()> {
         self.inner.authenticate().await.map_err(binding_error)
+    }
+
+    /// Complete `ACIX_API.md` route catalog.
+    #[napi]
+    pub fn endpoints(&self) -> Vec<JsEndpointSpec> {
+        AnimeciXClient::endpoint_catalog()
+            .iter()
+            .map(endpoint_spec)
+            .collect()
+    }
+
+    /// Execute any catalog route. Options are the camelCase JSON form of
+    /// `capella::EndpointOptions`.
+    #[napi]
+    pub async fn request(&self, endpoint: String, options_json: Option<String>) -> Result<String> {
+        let options = endpoint_options(options_json.as_deref())?;
+        self.inner
+            .request_endpoint(&endpoint, &options)
+            .await
+            .and_then(|response| {
+                serde_json::to_string(&response)
+                    .map_err(|error| capella::animecix::Error::InvalidResponse(error.to_string()))
+            })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn live_gateway(&self) -> Result<JsRealtimeConnection> {
+        self.inner
+            .live_gateway()
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn join_live(
+        &self,
+        event_id: String,
+        translator_id: String,
+    ) -> Result<JsRealtimeConnection> {
+        self.inner
+            .join_live(json_scalar(&event_id), json_scalar(&translator_id))
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
     }
 
     #[napi]
@@ -332,15 +456,42 @@ pub struct JsAnizmClient {
 #[napi]
 impl JsAnizmClient {
     #[napi(constructor)]
-    pub fn new(email: String, password: String) -> Result<Self> {
-        AnizmClient::with_credentials(email, password)
-            .map(|inner| Self { inner })
-            .map_err(binding_error)
+    pub fn new(email: Option<String>, password: Option<String>) -> Result<Self> {
+        let inner = match (email, password) {
+            (None, None) => AnizmClient::new(),
+            (Some(email), Some(password)) => AnizmClient::with_credentials(email, password),
+            _ => {
+                return Err(Error::from_reason(
+                    "email and password must either both be supplied or both be omitted",
+                ));
+            }
+        }
+        .map_err(binding_error)?;
+        Ok(Self { inner })
     }
 
     #[napi]
     pub async fn authenticate(&self) -> Result<()> {
         self.inner.authenticate().await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub fn endpoints(&self) -> Vec<JsEndpointSpec> {
+        AnizmClient::endpoint_catalog()
+            .iter()
+            .map(endpoint_spec)
+            .collect()
+    }
+
+    #[napi]
+    pub async fn request(&self, endpoint: String, options_json: Option<String>) -> Result<String> {
+        let options = endpoint_options(options_json.as_deref())?;
+        let response = self
+            .inner
+            .request_endpoint(&endpoint, &options)
+            .await
+            .map_err(binding_error)?;
+        serde_json::to_string(&response).map_err(binding_error)
     }
 
     #[napi]
@@ -478,6 +629,112 @@ impl JsOpenAnimeClient {
     #[napi]
     pub async fn authenticate(&self) -> Result<()> {
         self.inner.authenticate().await.map_err(binding_error)
+    }
+
+    #[napi]
+    pub fn endpoints(&self) -> Vec<JsEndpointSpec> {
+        OpenAnimeClient::endpoint_catalog()
+            .iter()
+            .map(endpoint_spec)
+            .collect()
+    }
+
+    #[napi]
+    pub async fn request(&self, endpoint: String, options_json: Option<String>) -> Result<String> {
+        let options = endpoint_options(options_json.as_deref())?;
+        let response = self
+            .inner
+            .request_endpoint(&endpoint, &options)
+            .await
+            .map_err(binding_error)?;
+        serde_json::to_string(&response).map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn stream_endpoint(
+        &self,
+        endpoint: String,
+        options_json: Option<String>,
+    ) -> Result<JsRealtimeConnection> {
+        let options = endpoint_options(options_json.as_deref())?;
+        self.inner
+            .stream_endpoint(&endpoint, &options)
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn latest_episode_gateway(&self) -> Result<JsRealtimeConnection> {
+        self.inner
+            .latest_episode_gateway()
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn watch_together(&self) -> Result<JsRealtimeConnection> {
+        self.inner
+            .watch_together()
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn create_watch_together(
+        &self,
+        anime_json: String,
+        timestamp: f64,
+    ) -> Result<JsRealtimeConnection> {
+        let anime = serde_json::from_str(&anime_json)
+            .map_err(|error| Error::from_reason(format!("invalid animeJson: {error}")))?;
+        self.inner
+            .create_watch_together(anime, timestamp)
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn join_watch_together(
+        &self,
+        room_code: String,
+        password: Option<String>,
+        anime_json: String,
+        timestamp: f64,
+    ) -> Result<JsRealtimeConnection> {
+        let anime = serde_json::from_str(&anime_json)
+            .map_err(|error| Error::from_reason(format!("invalid animeJson: {error}")))?;
+        self.inner
+            .join_watch_together(&room_code, password.as_deref(), anime, timestamp)
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn notification_stream(&self) -> Result<JsRealtimeConnection> {
+        self.inner
+            .notification_stream()
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
+    }
+
+    #[napi]
+    pub async fn ai_search_stream(
+        &self,
+        query: String,
+        mode: String,
+        challenge_token: Option<String>,
+    ) -> Result<JsRealtimeConnection> {
+        self.inner
+            .ai_search_stream(&query, &mode, challenge_token.as_deref())
+            .await
+            .map(|inner| JsRealtimeConnection { inner })
+            .map_err(binding_error)
     }
 
     #[napi]
@@ -934,6 +1191,45 @@ fn anizm_mutation_response(response: AnizmMutationResponse) -> JsAnizmMutationRe
         status: response.status as u32,
         body: response.body,
     }
+}
+
+fn endpoint_spec(spec: &capella::EndpointSpec) -> JsEndpointSpec {
+    JsEndpointSpec {
+        key: spec.key.to_owned(),
+        method: spec.method.as_str().to_owned(),
+        path: spec.path.to_owned(),
+        auth: enum_name(spec.auth),
+        request: enum_name(spec.request),
+        response: enum_name(spec.response),
+        description: spec.description.to_owned(),
+    }
+}
+
+fn endpoint_options(value: Option<&str>) -> Result<capella::EndpointOptions> {
+    capella::EndpointOptions::from_json(value.unwrap_or("")).map_err(binding_error)
+}
+
+fn enum_name(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn json_args(value: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(value)
+        .map_err(|error| Error::from_reason(format!("invalid argsJson: {error}")))?;
+    Ok(match value {
+        serde_json::Value::Array(values) => values,
+        value => vec![value],
+    })
+}
+
+fn json_scalar(value: &str) -> serde_json::Value {
+    serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_owned()))
 }
 
 fn binding_error(error: impl std::fmt::Display) -> Error {

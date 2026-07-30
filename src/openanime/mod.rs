@@ -3,8 +3,10 @@
 //! The client owns the Vanguard session handshake and, when credentials are
 //! configured, the OpenAnime access/refresh-token lifecycle.
 
+pub mod endpoints;
+
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,9 +17,42 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::http::{
+    EndpointAuth, EndpointBody, EndpointError, EndpointOptions, EndpointResponse, EndpointSpec,
+    apply_endpoint_options, decode_endpoint_response, endpoint_url, find_endpoint, same_origin,
+};
+
+pub use endpoints::ENDPOINTS;
+
 const API_BASE: &str = "https://api.openani.me/";
 const JIKAN_BASE: &str = "https://api.jikan.moe/v4/";
+const WEBSITE_ORIGIN: &str = "https://openani.me";
+const LATEST_GATEWAY: &str = "wss://gateway.openani.me/anime/ws";
+const WATCH_TOGETHER: &str = "https://socket.openani.me/";
 const GATEWAY_SESSION_LIFETIME: Duration = Duration::from_secs(4 * 60 + 30);
+
+/// Events accepted by OpenAnime's Watch Together Socket.IO service.
+pub const WATCH_TOGETHER_CLIENT_EVENTS: &[&str] = &[
+    "create", "login", "message", "roomData", "navigate", "ban", "kick", "mute", "mod",
+];
+
+/// Events consumed from OpenAnime's Watch Together service.
+pub const WATCH_TOGETHER_SERVER_EVENTS: &[&str] = &[
+    "message",
+    "systemMessage",
+    "mute",
+    "participants",
+    "ban",
+    "modControl",
+    "performNavigate",
+    "playerTimestamp",
+    "playerState",
+    "roomNameUpdated",
+    "disconnect",
+];
+
+/// Notification SSE event names emitted by the production client.
+pub const NOTIFICATION_EVENTS: &[&str] = &["initial", "new"];
 
 /// Errors produced by the OpenAnime client.
 #[derive(Debug, Error)]
@@ -52,6 +87,12 @@ pub enum Error {
 
     #[error("OpenAnime has no catalog entry with MyAnimeList ID {0}")]
     AnimeNotFound(u64),
+
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
+
+    #[error("OpenAnime real-time connection failed: {0}")]
+    Realtime(#[from] crate::realtime::Error),
 }
 
 /// A compact search result returned by OpenAnime.
@@ -277,6 +318,10 @@ pub struct PublishedEpisode {
 #[derive(Default)]
 pub struct OpenAnimeClientBuilder {
     credentials: Option<Credentials>,
+    api_base: Option<Url>,
+    jikan_base: Option<Url>,
+    latest_gateway: Option<Url>,
+    watch_together: Option<Url>,
 }
 
 impl OpenAnimeClientBuilder {
@@ -288,6 +333,31 @@ impl OpenAnimeClientBuilder {
         self
     }
 
+    /// Override the main API origin. Primarily useful for integration tests or
+    /// a compatible self-hosted deployment.
+    pub fn api_base(mut self, api_base: Url) -> Self {
+        self.api_base = Some(api_base);
+        self
+    }
+
+    /// Override the Jikan API origin used only for MAL title aliases.
+    pub fn jikan_base(mut self, jikan_base: Url) -> Self {
+        self.jikan_base = Some(jikan_base);
+        self
+    }
+
+    /// Override the latest-episode WebSocket URL.
+    pub fn latest_gateway(mut self, latest_gateway: Url) -> Self {
+        self.latest_gateway = Some(latest_gateway);
+        self
+    }
+
+    /// Override the Watch Together Socket.IO origin.
+    pub fn watch_together(mut self, watch_together: Url) -> Self {
+        self.watch_together = Some(watch_together);
+        self
+    }
+
     pub fn build(self) -> Result<OpenAnimeClient, Error> {
         if let Some(credentials) = &self.credentials
             && (credentials.email.trim().is_empty() || credentials.password.is_empty())
@@ -296,17 +366,45 @@ impl OpenAnimeClientBuilder {
                 "OpenAnime email and password must both be non-empty".to_owned(),
             ));
         }
+        let api_base = checked_base_url(
+            self.api_base
+                .unwrap_or_else(|| Url::parse(API_BASE).expect("valid OpenAnime API URL")),
+            "OpenAnime API",
+        )?;
+        let jikan_base = checked_base_url(
+            self.jikan_base
+                .unwrap_or_else(|| Url::parse(JIKAN_BASE).expect("valid Jikan API URL")),
+            "Jikan API",
+        )?;
+        let latest_gateway = checked_realtime_url(
+            self.latest_gateway
+                .unwrap_or_else(|| Url::parse(LATEST_GATEWAY).expect("valid gateway URL")),
+            "latest-episode gateway",
+        )?;
+        let watch_together = checked_realtime_url(
+            self.watch_together
+                .unwrap_or_else(|| Url::parse(WATCH_TOGETHER).expect("valid Socket.IO URL")),
+            "Watch Together",
+        )?;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
             .user_agent(concat!("capella/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let stream_http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(Duration::from_secs(20))
+            .user_agent(concat!("capella/", env!("CARGO_PKG_VERSION")))
+            .build()?;
         Ok(OpenAnimeClient {
             inner: Arc::new(Inner {
                 http,
-                api_base: Url::parse(API_BASE).expect("valid OpenAnime API URL"),
-                jikan_base: Url::parse(JIKAN_BASE).expect("valid Jikan API URL"),
+                stream_http,
+                api_base,
+                jikan_base,
+                latest_gateway,
+                watch_together,
                 credentials: self.credentials,
                 gateway: Mutex::new(None),
                 auth: Mutex::new(None),
@@ -342,6 +440,245 @@ impl OpenAnimeClient {
     /// Authenticate now instead of waiting for the first publishing request.
     pub async fn authenticate(&self) -> Result<(), Error> {
         self.access_token().await.map(|_| ())
+    }
+
+    /// Every HTTP route documented in `OPENANI_API.md`.
+    pub const fn endpoint_catalog() -> &'static [EndpointSpec] {
+        ENDPOINTS
+    }
+
+    /// Execute one route from the complete OpenAnime endpoint catalog. Every
+    /// normal API request receives a fresh Vanguard proof; user endpoints also
+    /// participate in access-token refresh and login fallback.
+    pub async fn request_endpoint(
+        &self,
+        key: &str,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let endpoint = find_endpoint(ENDPOINTS, key).ok_or_else(|| {
+            EndpointError::InvalidInput(format!("unknown OpenAnime endpoint `{key}`"))
+        })?;
+        self.execute_endpoint(endpoint, options).await
+    }
+
+    /// Open any streaming catalog endpoint as an SSE-style event queue. This
+    /// covers AI search, notification SSE, and the device-auth (`/dag`) stream
+    /// while retaining the catalog's Vanguard/user authentication policy.
+    pub async fn stream_endpoint(
+        &self,
+        key: &str,
+        options: &EndpointOptions,
+    ) -> Result<crate::realtime::Connection, Error> {
+        let endpoint = find_endpoint(ENDPOINTS, key).ok_or_else(|| {
+            EndpointError::InvalidInput(format!("unknown OpenAnime endpoint `{key}`"))
+        })?;
+        let auth = options.auth.unwrap_or(endpoint.auth);
+        if matches!(
+            auth,
+            EndpointAuth::Token
+                | EndpointAuth::Xsrf
+                | EndpointAuth::OptionalSession
+                | EndpointAuth::Session
+                | EndpointAuth::Role
+        ) {
+            return Err(EndpointError::InvalidInput(format!(
+                "authentication mode {auth:?} does not apply to OpenAnime"
+            ))
+            .into());
+        }
+        let url = endpoint_url(&self.inner.api_base, endpoint.path, &options.path_params)?;
+        if !same_origin(&url, &self.inner.api_base)
+            && matches!(auth, EndpointAuth::OptionalUser | EndpointAuth::User)
+        {
+            return Err(EndpointError::InvalidInput(
+                "OpenAnime user credentials cannot be sent to a cross-origin endpoint".to_owned(),
+            )
+            .into());
+        }
+        for attempt in 0..2 {
+            let gateway = if matches!(
+                auth,
+                EndpointAuth::Gateway | EndpointAuth::OptionalUser | EndpointAuth::User
+            ) {
+                Some(self.gateway_token().await?)
+            } else {
+                None
+            };
+            let access = match auth {
+                EndpointAuth::User => Some(self.access_token().await?),
+                EndpointAuth::OptionalUser => self
+                    .inner
+                    .auth
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|tokens| tokens.access.clone()),
+                _ => None,
+            };
+            let mut request = self
+                .inner
+                .stream_http
+                .request(endpoint.method.into(), url.clone())
+                .header(
+                    "Accept",
+                    "text/event-stream, application/json, text/plain, */*",
+                );
+            if let Some(gateway) = gateway {
+                request = request.header("Gateway-Token", gateway);
+            }
+            if let Some(access) = &access {
+                request = request.header("Authorization", access);
+            }
+            request = apply_endpoint_options(request, options)?;
+            let response = request.send().await?;
+            if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 && access.is_some() {
+                self.renew_auth(access.as_deref()).await?;
+                continue;
+            }
+            return crate::realtime::Connection::sse(response)
+                .await
+                .map_err(Error::from);
+        }
+        unreachable!("OpenAnime stream authentication loop always returns")
+    }
+
+    /// Connect the uploader/admin latest-episode WebSocket and authenticate it
+    /// with operation 4. Incoming operation 5 payloads are returned by the
+    /// generic real-time event queue.
+    pub async fn latest_episode_gateway(&self) -> Result<crate::realtime::Connection, Error> {
+        let token = self.access_token().await?;
+        let headers = BTreeMap::from([("Origin".to_owned(), WEBSITE_ORIGIN.to_owned())]);
+        let connection =
+            crate::realtime::Connection::websocket(self.inner.latest_gateway.as_str(), &headers)
+                .await?;
+        connection
+            .send_json(&json!({ "op": 4, "d": { "token": token } }))
+            .await?;
+        Ok(connection)
+    }
+
+    /// Connect the Watch Together Socket.IO service. Use `emit` for all
+    /// documented `create`, `login`, `message`, `roomData`, navigation, and
+    /// moderation events.
+    pub async fn watch_together(&self) -> Result<crate::realtime::Connection, Error> {
+        let gateway = self.gateway_token().await?;
+        let headers = BTreeMap::from([
+            ("Gateway-Token".to_owned(), gateway),
+            ("Origin".to_owned(), WEBSITE_ORIGIN.to_owned()),
+        ]);
+        crate::realtime::Connection::socket_io(self.inner.watch_together.as_str(), &headers)
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Create and authenticate a Watch Together room. The resulting
+    /// connection emits the room creation result through its normal event
+    /// queue.
+    pub async fn create_watch_together(
+        &self,
+        anime: Value,
+        timestamp: f64,
+    ) -> Result<crate::realtime::Connection, Error> {
+        validate_watch_payload(&anime, timestamp)?;
+        let token = self.access_token().await?;
+        let connection = self.watch_together().await?;
+        connection
+            .emit(
+                "create",
+                &[json!({
+                    "token": token,
+                    "anime": anime,
+                    "timestamp": timestamp,
+                })],
+            )
+            .await?;
+        Ok(connection)
+    }
+
+    /// Join and authenticate an existing Watch Together room.
+    pub async fn join_watch_together(
+        &self,
+        room_code: &str,
+        password: Option<&str>,
+        anime: Value,
+        timestamp: f64,
+    ) -> Result<crate::realtime::Connection, Error> {
+        validate_nonempty(room_code, "Watch Together room code")?;
+        validate_watch_payload(&anime, timestamp)?;
+        let token = self.access_token().await?;
+        let connection = self.watch_together().await?;
+        let mut payload = json!({
+            "token": token,
+            "roomId": format!("room:{room_code}"),
+            "anime": anime,
+            "timestamp": timestamp,
+        });
+        if let Some(password) = password.filter(|value| !value.is_empty()) {
+            payload["password"] = json!(password);
+        }
+        connection.emit("login", &[payload]).await?;
+        Ok(connection)
+    }
+
+    /// Open the authenticated notification SSE stream.
+    pub async fn notification_stream(&self) -> Result<crate::realtime::Connection, Error> {
+        let url = self.api_url(&["user", "notifications", "sse"])?;
+        for attempt in 0..2 {
+            let gateway = self.gateway_token().await?;
+            let token = self.access_token().await?;
+            let response = self
+                .inner
+                .stream_http
+                .get(url.clone())
+                .header("Gateway-Token", gateway)
+                .header("Authorization", &token)
+                .header("Accept", "text/event-stream")
+                .send()
+                .await?;
+            if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.renew_auth(Some(&token)).await?;
+                continue;
+            }
+            return crate::realtime::Connection::sse(response)
+                .await
+                .map_err(Error::from);
+        }
+        unreachable!("OpenAnime SSE authentication loop always returns")
+    }
+
+    /// Open the streamed AI-search endpoint. Supplying a challenge token uses
+    /// the documented POST form; otherwise a GET stream is opened.
+    pub async fn ai_search_stream(
+        &self,
+        query: &str,
+        mode: &str,
+        challenge_token: Option<&str>,
+    ) -> Result<crate::realtime::Connection, Error> {
+        validate_nonempty(query, "AI search query")?;
+        validate_nonempty(mode, "AI search mode")?;
+        let url = self.api_url(&["anime", "ai-search"])?;
+        let gateway = self.gateway_token().await?;
+        let mut request = self
+            .inner
+            .stream_http
+            .request(
+                if challenge_token.is_some() {
+                    Method::POST
+                } else {
+                    Method::GET
+                },
+                url,
+            )
+            .header("Gateway-Token", gateway)
+            .header("Accept", "text/event-stream")
+            .query(&[("q", query), ("mode", mode)]);
+        if let Some(token) = challenge_token {
+            request = request.json(&json!({ "tk": token }));
+        }
+        let response = request.send().await?;
+        crate::realtime::Connection::sse(response)
+            .await
+            .map_err(Error::from)
     }
 
     /// Search the OpenAnime catalog by title.
@@ -743,6 +1080,127 @@ impl OpenAnimeClient {
         Ok(PublishedEpisode { anime, response })
     }
 
+    async fn execute_endpoint(
+        &self,
+        endpoint: &EndpointSpec,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let auth = options.auth.unwrap_or(endpoint.auth);
+        if matches!(
+            auth,
+            EndpointAuth::Token
+                | EndpointAuth::Xsrf
+                | EndpointAuth::OptionalSession
+                | EndpointAuth::Session
+                | EndpointAuth::Role
+        ) {
+            return Err(EndpointError::InvalidInput(format!(
+                "authentication mode {auth:?} does not apply to OpenAnime"
+            ))
+            .into());
+        }
+        let url = endpoint_url(&self.inner.api_base, endpoint.path, &options.path_params)?;
+        if !same_origin(&url, &self.inner.api_base)
+            && matches!(auth, EndpointAuth::OptionalUser | EndpointAuth::User)
+        {
+            return Err(EndpointError::InvalidInput(
+                "OpenAnime user credentials cannot be sent to a cross-origin endpoint".to_owned(),
+            )
+            .into());
+        }
+        let mut effective = options.clone();
+        if effective.body.is_none()
+            && effective.form.is_empty()
+            && effective.files.is_empty()
+            && effective.body_base64.is_none()
+            && matches!(endpoint.path, "/user/refresh" | "/user/logout")
+            && let Some(refresh) = self
+                .inner
+                .auth
+                .lock()
+                .await
+                .as_ref()
+                .map(|tokens| tokens.refresh.clone())
+        {
+            effective.body = Some(json!({ "refreshToken": refresh }));
+        }
+
+        let attempts = if matches!(auth, EndpointAuth::User | EndpointAuth::OptionalUser) {
+            2
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            let gateway = if matches!(
+                auth,
+                EndpointAuth::Gateway | EndpointAuth::OptionalUser | EndpointAuth::User
+            ) {
+                Some(self.gateway_token().await?)
+            } else {
+                None
+            };
+            let access = match auth {
+                EndpointAuth::User => Some(self.access_token().await?),
+                EndpointAuth::OptionalUser => self
+                    .inner
+                    .auth
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|tokens| tokens.access.clone()),
+                _ => None,
+            };
+            let mut request = self.inner.http.request(endpoint.method.into(), url.clone());
+            if let Some(gateway) = gateway {
+                request = request.header("Gateway-Token", gateway);
+            }
+            if let Some(access) = &access {
+                request = request.header("Authorization", access);
+            }
+            if let Some(referer) = &effective.referer {
+                request = request.header("Referer", referer);
+            }
+            request = apply_endpoint_options(request, &effective)?;
+            let response = request.send().await?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && access.is_some()
+                && matches!(auth, EndpointAuth::User | EndpointAuth::OptionalUser)
+            {
+                self.renew_auth(access.as_deref()).await?;
+                continue;
+            }
+            let mut allowed = effective.allow_status.clone();
+            if status.is_redirection() {
+                allowed.push(status.as_u16());
+            }
+            let decoded = decode_endpoint_response(
+                response,
+                effective.response.unwrap_or(endpoint.response),
+                &allowed,
+            )
+            .await?;
+
+            if let EndpointBody::Json(value) = &decoded.body
+                && matches!(
+                    endpoint.path,
+                    "/user/auth" | "/user/refresh" | "/user/verify"
+                )
+                && let Some(tokens) = auth_tokens_from_value(value)
+            {
+                *self.inner.auth.lock().await = Some(tokens);
+            }
+            if (endpoint.path == "/user/logout" && endpoint.method == crate::http::HttpMethod::Post)
+                || (endpoint.path == "/user" && endpoint.method == crate::http::HttpMethod::Delete)
+            {
+                *self.inner.auth.lock().await = None;
+            }
+            return Ok(decoded);
+        }
+        unreachable!("OpenAnime endpoint retry loop always returns")
+    }
+
     async fn resolve_from_titles<'a>(
         &self,
         mal_id: u64,
@@ -1014,8 +1472,11 @@ impl OpenAnimeClient {
 
 struct Inner {
     http: reqwest::Client,
+    stream_http: reqwest::Client,
     api_base: Url,
     jikan_base: Url,
+    latest_gateway: Url,
+    watch_together: Url,
     credentials: Option<Credentials>,
     gateway: Mutex<Option<GatewaySession>>,
     auth: Mutex<Option<AuthTokens>>,
@@ -1031,9 +1492,50 @@ struct GatewaySession {
     created: Instant,
 }
 
+#[derive(Clone)]
 struct AuthTokens {
     access: String,
     refresh: String,
+}
+
+fn checked_realtime_url(url: Url, description: &str) -> Result<Url, Error> {
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") || url.host_str().is_none() {
+        return Err(Error::InvalidInput(format!(
+            "{description} URL must be absolute HTTP(S) or WS(S)"
+        )));
+    }
+    Ok(url)
+}
+
+fn checked_base_url(url: Url, description: &str) -> Result<Url, Error> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(Error::InvalidInput(format!(
+            "{description} base URL must be an absolute HTTP(S) URL"
+        )));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(Error::InvalidInput(format!(
+            "{description} base URL cannot contain a query or fragment"
+        )));
+    }
+    Ok(url)
+}
+
+fn auth_tokens_from_value(value: &Value) -> Option<AuthTokens> {
+    let value = if value.get("token").is_some() {
+        value
+    } else {
+        value.get("data")?
+    };
+    let access = value.get("token")?.as_str()?.trim();
+    let refresh = value.get("refreshToken")?.as_str()?.trim();
+    if access.is_empty() || refresh.is_empty() {
+        return None;
+    }
+    Some(AuthTokens {
+        access: access.to_owned(),
+        refresh: refresh.to_owned(),
+    })
 }
 
 fn append_segments(base: &Url, segments: &[&str]) -> Result<Url, Error> {
@@ -1199,6 +1701,20 @@ fn push_unique(values: &mut Vec<String>, candidate: &str) {
     }
 }
 
+fn validate_watch_payload(anime: &Value, timestamp: f64) -> Result<(), Error> {
+    if !anime.is_object() {
+        return Err(Error::InvalidInput(
+            "Watch Together anime payload must be a JSON object".to_owned(),
+        ));
+    }
+    if !timestamp.is_finite() || timestamp < 0.0 {
+        return Err(Error::InvalidInput(
+            "Watch Together timestamp must be a finite non-negative number".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_link(link: &str) -> Result<(), Error> {
     let url = Url::parse(link)
         .map_err(|error| Error::InvalidInput(format!("invalid player URL: {error}")))?;
@@ -1261,6 +1777,19 @@ fn random_uuid() -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_endpoint_catalog_is_unique() {
+        assert_eq!(ENDPOINTS.len(), 122);
+        let keys = ENDPOINTS
+            .iter()
+            .map(|endpoint| endpoint.key)
+            .collect::<HashSet<_>>();
+        assert_eq!(keys.len(), ENDPOINTS.len());
+        assert!(keys.contains("POST /anime"));
+        assert!(keys.contains("GET /user/notifications/sse"));
+        assert!(keys.contains("GET https://socket.openani.me/anime-info/{roomCode}"));
+    }
 
     #[test]
     fn recognizes_stable_link_providers() {

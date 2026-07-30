@@ -6,6 +6,7 @@ use std::{
 };
 
 use capella::{
+    EndpointOptions,
     animecix::{
         AnimeciXClient, MediaType as AnimeciXMediaType, VideoPayload as AnimeciXVideoPayload,
         VideoTitle as AnimeciXVideoTitle,
@@ -15,6 +16,7 @@ use capella::{
         TranslationCreate as AnizmTranslationCreate, VideoCreate as AnizmVideoCreate,
     },
     openanime::{EpisodeSource, Fansub, FansubUpdate, OpenAnimeClient, Player, PlayerProvider},
+    realtime::Connection as RealtimeConnection,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +46,22 @@ pub struct CapellaAnimeciXClientResult {
 pub struct CapellaAnizmClient {
     inner: AnizmClient,
     runtime: tokio::runtime::Runtime,
+}
+
+/// Opaque real-time connection and the Tokio runtime hosting its background
+/// WebSocket/Socket.IO/SSE task.
+pub struct CapellaRealtime {
+    inner: RealtimeConnection,
+    runtime: tokio::runtime::Runtime,
+}
+
+/// Result returned when constructing an opaque real-time connection.
+#[repr(C)]
+pub struct CapellaRealtimeResult {
+    /// Non-null on success. Release with `capella_realtime_free`.
+    pub connection: *mut CapellaRealtime,
+    /// Non-null on failure. Release with `capella_string_free`.
+    pub error: *mut c_char,
 }
 
 /// Result returned when constructing an opaque Anizm client.
@@ -259,6 +277,45 @@ pub unsafe extern "C" fn capella_client_authenticate(client: *mut CapellaClient)
             .block_on(client.inner.authenticate())
             .map_err(|error| error.to_string())?;
         Ok("null".to_owned())
+    })
+}
+
+/// Return the complete OpenAnime HTTP endpoint catalog as JSON.
+///
+/// # Safety
+///
+/// `client` must be a live client pointer for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_endpoints(client: *mut CapellaClient) -> CapellaResult {
+    ffi_result(|| {
+        let _ = unsafe { required_client(client) }?;
+        serde_json::to_string(OpenAnimeClient::endpoint_catalog())
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Execute any OpenAnime catalog endpoint. `options_json` is the camelCase
+/// JSON form of `EndpointOptions` and may be null for defaults.
+///
+/// # Safety
+///
+/// `client` and `endpoint` must be valid; a non-null `options_json` must be a
+/// valid NUL-terminated UTF-8 string for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_request(
+    client: *mut CapellaClient,
+    endpoint: *const c_char,
+    options_json: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let client = unsafe { required_client(client) }?;
+        let endpoint = unsafe { required_string(endpoint, "endpoint") }?;
+        let options = unsafe { endpoint_options(options_json) }?;
+        let response = client
+            .runtime
+            .block_on(client.inner.request_endpoint(endpoint, &options))
+            .map_err(|error| error.to_string())?;
+        serde_json::to_string(&response).map_err(|error| error.to_string())
     })
 }
 
@@ -777,9 +834,159 @@ pub unsafe extern "C" fn capella_client_ass_subtitle(
     })
 }
 
-/// Create an AnimeciX client from a required bearer token and optional login
-/// credentials. Email and password must either both be null or both be valid
-/// strings.
+/// Open any streaming OpenAnime catalog endpoint as a real-time event handle.
+///
+/// # Safety
+///
+/// `client` and `endpoint` must be valid. `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_stream_endpoint(
+    client: *mut CapellaClient,
+    endpoint: *const c_char,
+    options_json: *const c_char,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        let endpoint = unsafe { required_string(endpoint, "endpoint") }?.to_owned();
+        let options = unsafe { endpoint_options(options_json) }?;
+        realtime_runtime(|runtime| {
+            runtime.block_on(client.inner.clone().stream_endpoint(&endpoint, &options))
+        })
+    })
+}
+
+/// Connect OpenAnime's authenticated latest-episode WebSocket.
+///
+/// # Safety
+///
+/// `client` must be a live OpenAnime client pointer for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_latest_episode_gateway(
+    client: *mut CapellaClient,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        realtime_runtime(|runtime| runtime.block_on(client.inner.clone().latest_episode_gateway()))
+    })
+}
+
+/// Connect the OpenAnime Watch Together Socket.IO service.
+///
+/// # Safety
+///
+/// `client` must be a live OpenAnime client pointer for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_watch_together(
+    client: *mut CapellaClient,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        realtime_runtime(|runtime| runtime.block_on(client.inner.clone().watch_together()))
+    })
+}
+
+/// Create and authenticate an OpenAnime Watch Together room.
+///
+/// # Safety
+///
+/// `client` and `anime_json` must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_create_watch_together(
+    client: *mut CapellaClient,
+    anime_json: *const c_char,
+    timestamp: f64,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        let anime: Value =
+            serde_json::from_str(unsafe { required_string(anime_json, "anime_json")? })
+                .map_err(|error| format!("invalid anime JSON: {error}"))?;
+        realtime_runtime(|runtime| {
+            runtime.block_on(client.inner.clone().create_watch_together(anime, timestamp))
+        })
+    })
+}
+
+/// Join and authenticate an OpenAnime Watch Together room. `password` may be
+/// null.
+///
+/// # Safety
+///
+/// `client`, `room_code`, and `anime_json` must be valid. A non-null password
+/// must also be valid NUL-terminated UTF-8 for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_join_watch_together(
+    client: *mut CapellaClient,
+    room_code: *const c_char,
+    password: *const c_char,
+    anime_json: *const c_char,
+    timestamp: f64,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        let room_code = unsafe { required_string(room_code, "room_code") }?.to_owned();
+        let password = unsafe { optional_string(password, "password") }?.map(str::to_owned);
+        let anime: Value =
+            serde_json::from_str(unsafe { required_string(anime_json, "anime_json")? })
+                .map_err(|error| format!("invalid anime JSON: {error}"))?;
+        realtime_runtime(|runtime| {
+            runtime.block_on(client.inner.clone().join_watch_together(
+                &room_code,
+                password.as_deref(),
+                anime,
+                timestamp,
+            ))
+        })
+    })
+}
+
+/// Open OpenAnime's authenticated notification SSE stream.
+///
+/// # Safety
+///
+/// `client` must be a live OpenAnime client pointer for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_notification_stream(
+    client: *mut CapellaClient,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        realtime_runtime(|runtime| runtime.block_on(client.inner.clone().notification_stream()))
+    })
+}
+
+/// Open OpenAnime's streamed AI search. `challenge_token` may be null.
+///
+/// # Safety
+///
+/// `client`, `query`, and `mode` must be valid. A non-null challenge token
+/// must also be valid NUL-terminated UTF-8 for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_client_ai_search_stream(
+    client: *mut CapellaClient,
+    query: *const c_char,
+    mode: *const c_char,
+    challenge_token: *const c_char,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_client(client) }?;
+        let query = unsafe { required_string(query, "query") }?.to_owned();
+        let mode = unsafe { required_string(mode, "mode") }?.to_owned();
+        let challenge =
+            unsafe { optional_string(challenge_token, "challenge_token") }?.map(str::to_owned);
+        realtime_runtime(|runtime| {
+            runtime.block_on(client.inner.clone().ai_search_stream(
+                &query,
+                &mode,
+                challenge.as_deref(),
+            ))
+        })
+    })
+}
+
+/// Create an AnimeciX client from an optional bearer token and optional login
+/// credentials. A null/empty token enables public or session-only use. Email
+/// and password must either both be null or both be valid strings.
 ///
 /// # Safety
 ///
@@ -792,12 +999,16 @@ pub unsafe extern "C" fn capella_animecix_client_new(
     password: *const c_char,
 ) -> CapellaAnimeciXClientResult {
     ffi_animecix_client_result(|| {
-        let token = unsafe { required_string(bearer_token, "bearer_token") }?;
+        let token = unsafe { optional_string(bearer_token, "bearer_token") }?.unwrap_or("");
         let email = unsafe { optional_string(email, "email") }?;
         let password = unsafe { optional_string(password, "password") }?;
-        let inner = match (email, password) {
-            (None, None) => AnimeciXClient::new(token),
-            (Some(email), Some(password)) => {
+        let inner = match (email, password, token.trim().is_empty()) {
+            (None, None, true) => AnimeciXClient::anonymous(),
+            (None, None, false) => AnimeciXClient::new(token),
+            (Some(email), Some(password), true) => {
+                AnimeciXClient::with_web_credentials(email, password)
+            }
+            (Some(email), Some(password), false) => {
                 AnimeciXClient::with_credentials(token, email, password)
             }
             _ => {
@@ -844,6 +1055,85 @@ pub unsafe extern "C" fn capella_animecix_client_authenticate(
             .block_on(client.inner.authenticate())
             .map_err(|error| error.to_string())?;
         Ok("null".to_owned())
+    })
+}
+
+/// Return the complete AnimeciX HTTP endpoint catalog as JSON.
+///
+/// # Safety
+///
+/// `client` must be live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_animecix_client_endpoints(
+    client: *mut CapellaAnimeciXClient,
+) -> CapellaResult {
+    ffi_result(|| {
+        let _ = unsafe { required_animecix_client(client) }?;
+        serde_json::to_string(AnimeciXClient::endpoint_catalog()).map_err(|error| error.to_string())
+    })
+}
+
+/// Execute any AnimeciX catalog endpoint.
+///
+/// # Safety
+///
+/// `client` and `endpoint` must be valid. `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_animecix_client_request(
+    client: *mut CapellaAnimeciXClient,
+    endpoint: *const c_char,
+    options_json: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let client = unsafe { required_animecix_client(client) }?;
+        let endpoint = unsafe { required_string(endpoint, "endpoint") }?;
+        let options = unsafe { endpoint_options(options_json) }?;
+        let response = client
+            .runtime
+            .block_on(client.inner.request_endpoint(endpoint, &options))
+            .map_err(|error| error.to_string())?;
+        serde_json::to_string(&response).map_err(|error| error.to_string())
+    })
+}
+
+/// Connect and authenticate AnimeciX's live Socket.IO gateway.
+///
+/// # Safety
+///
+/// `client` must be live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_animecix_client_live_gateway(
+    client: *mut CapellaAnimeciXClient,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_animecix_client(client) }?;
+        realtime_runtime(|runtime| runtime.block_on(client.inner.clone().live_gateway()))
+    })
+}
+
+/// Connect AnimeciX's gateway and join a live event. IDs are JSON scalars
+/// (for example `"123"` or `"\"mongo-id\""`).
+///
+/// # Safety
+///
+/// `client` and both ID strings must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_animecix_client_join_live(
+    client: *mut CapellaAnimeciXClient,
+    event_id_json: *const c_char,
+    translator_id_json: *const c_char,
+) -> CapellaRealtimeResult {
+    ffi_realtime_result(|| {
+        let client = unsafe { required_animecix_client(client) }?;
+        let event_id = unsafe { required_string(event_id_json, "event_id_json") }?;
+        let translator_id = unsafe { required_string(translator_id_json, "translator_id_json") }?;
+        let event_id: Value = serde_json::from_str(event_id)
+            .map_err(|error| format!("invalid event ID JSON: {error}"))?;
+        let translator_id: Value = serde_json::from_str(translator_id)
+            .map_err(|error| format!("invalid translator ID JSON: {error}"))?;
+        realtime_runtime(|runtime| {
+            runtime.block_on(client.inner.clone().join_live(event_id, translator_id))
+        })
     })
 }
 
@@ -994,11 +1284,12 @@ pub unsafe extern "C" fn capella_animecix_client_publish_multiple(
     })
 }
 
-/// Create an authenticated Anizm publishing client.
+/// Create an anonymous Anizm client when both arguments are null, or an
+/// authenticated client when both are valid strings.
 ///
 /// # Safety
 ///
-/// Both arguments must point to valid, NUL-terminated UTF-8 strings for the
+/// Every non-null argument must point to valid, NUL-terminated UTF-8 for the
 /// duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capella_anizm_client_new(
@@ -1006,10 +1297,18 @@ pub unsafe extern "C" fn capella_anizm_client_new(
     password: *const c_char,
 ) -> CapellaAnizmClientResult {
     ffi_anizm_client_result(|| {
-        let email = unsafe { required_string(email, "email") }?;
-        let password = unsafe { required_string(password, "password") }?;
-        let inner =
-            AnizmClient::with_credentials(email, password).map_err(|error| error.to_string())?;
+        let email = unsafe { optional_string(email, "email") }?;
+        let password = unsafe { optional_string(password, "password") }?;
+        let inner = match (email, password) {
+            (None, None) => AnizmClient::new(),
+            (Some(email), Some(password)) => AnizmClient::with_credentials(email, password),
+            _ => {
+                return Err(
+                    "email and password must either both be supplied or both be null".to_owned(),
+                );
+            }
+        }
+        .map_err(|error| error.to_string())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1047,6 +1346,44 @@ pub unsafe extern "C" fn capella_anizm_client_authenticate(
             .block_on(client.inner.authenticate())
             .map_err(|error| error.to_string())?;
         Ok("null".to_owned())
+    })
+}
+
+/// Return the complete Anizm HTTP endpoint catalog as JSON.
+///
+/// # Safety
+///
+/// `client` must be live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_anizm_client_endpoints(
+    client: *mut CapellaAnizmClient,
+) -> CapellaResult {
+    ffi_result(|| {
+        let _ = unsafe { required_anizm_client(client) }?;
+        serde_json::to_string(AnizmClient::endpoint_catalog()).map_err(|error| error.to_string())
+    })
+}
+
+/// Execute any Anizm catalog endpoint.
+///
+/// # Safety
+///
+/// `client` and `endpoint` must be valid. `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_anizm_client_request(
+    client: *mut CapellaAnizmClient,
+    endpoint: *const c_char,
+    options_json: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let client = unsafe { required_anizm_client(client) }?;
+        let endpoint = unsafe { required_string(endpoint, "endpoint") }?;
+        let options = unsafe { endpoint_options(options_json) }?;
+        let response = client
+            .runtime
+            .block_on(client.inner.request_endpoint(endpoint, &options))
+            .map_err(|error| error.to_string())?;
+        serde_json::to_string(&response).map_err(|error| error.to_string())
     })
 }
 
@@ -1259,6 +1596,160 @@ pub unsafe extern "C" fn capella_anizm_client_add_video(
     })
 }
 
+/// Receive one real-time event as JSON. Returns JSON `null` on timeout or
+/// clean close; `timeout_ms == 0` waits indefinitely.
+///
+/// # Safety
+///
+/// `connection` must be a live real-time handle for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_next(
+    connection: *mut CapellaRealtime,
+    timeout_ms: u64,
+) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        let event = if timeout_ms == 0 {
+            connection.runtime.block_on(connection.inner.next())
+        } else {
+            connection.runtime.block_on(
+                connection
+                    .inner
+                    .next_timeout(std::time::Duration::from_millis(timeout_ms)),
+            )
+        };
+        serde_json::to_string(&event).map_err(|error| error.to_string())
+    })
+}
+
+/// Emit a Socket.IO event. `args_json` is a JSON positional-argument array and
+/// may be null for no arguments.
+///
+/// # Safety
+///
+/// `connection` and `event` must be valid; `args_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_emit(
+    connection: *mut CapellaRealtime,
+    event: *const c_char,
+    args_json: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        let event = unsafe { required_string(event, "event") }?;
+        let args = unsafe { realtime_args(args_json) }?;
+        connection
+            .runtime
+            .block_on(connection.inner.emit(event, &args))
+            .map_err(|error| error.to_string())?;
+        Ok("null".to_owned())
+    })
+}
+
+/// Send one raw JSON WebSocket frame.
+///
+/// # Safety
+///
+/// `connection` and `value_json` must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_send_json(
+    connection: *mut CapellaRealtime,
+    value_json: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        let value = unsafe { required_string(value_json, "value_json") }?;
+        let value: Value = serde_json::from_str(value)
+            .map_err(|error| format!("invalid real-time JSON: {error}"))?;
+        connection
+            .runtime
+            .block_on(connection.inner.send_json(&value))
+            .map_err(|error| error.to_string())?;
+        Ok("null".to_owned())
+    })
+}
+
+/// Send one raw WebSocket text frame.
+///
+/// # Safety
+///
+/// `connection` and `text` must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_send_text(
+    connection: *mut CapellaRealtime,
+    text: *const c_char,
+) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        let text = unsafe { required_string(text, "text") }?;
+        connection
+            .runtime
+            .block_on(connection.inner.send_text(text))
+            .map_err(|error| error.to_string())?;
+        Ok("null".to_owned())
+    })
+}
+
+/// Send one raw binary WebSocket frame.
+///
+/// # Safety
+///
+/// `connection` must be live. If `length` is non-zero, `data` must point to at
+/// least `length` readable bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_send_binary(
+    connection: *mut CapellaRealtime,
+    data: *const u8,
+    length: usize,
+) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        if data.is_null() && length != 0 {
+            return Err("binary data cannot be null when length is non-zero".to_owned());
+        }
+        let bytes = if length == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data, length) }.to_vec()
+        };
+        connection
+            .runtime
+            .block_on(connection.inner.send_binary(bytes))
+            .map_err(|error| error.to_string())?;
+        Ok("null".to_owned())
+    })
+}
+
+/// Close a real-time connection.
+///
+/// # Safety
+///
+/// `connection` must be live for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_close(connection: *mut CapellaRealtime) -> CapellaResult {
+    ffi_result(|| {
+        let connection = unsafe { required_realtime(connection) }?;
+        connection
+            .runtime
+            .block_on(connection.inner.close())
+            .map_err(|error| error.to_string())?;
+        Ok("null".to_owned())
+    })
+}
+
+/// Release a real-time handle. Passing null is allowed.
+///
+/// # Safety
+///
+/// A non-null pointer must have been returned by a Capella real-time connect
+/// function and must not already have been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capella_realtime_free(connection: *mut CapellaRealtime) {
+    if !connection.is_null() {
+        unsafe { drop(Box::from_raw(connection)) };
+    }
+}
+
 /// Release a string returned in `CapellaResult` or either client-result type.
 /// Passing null is allowed.
 ///
@@ -1339,6 +1830,39 @@ fn ffi_result(action: impl FnOnce() -> Result<String, String>) -> CapellaResult 
     }
 }
 
+fn ffi_realtime_result(
+    action: impl FnOnce() -> Result<CapellaRealtime, String>,
+) -> CapellaRealtimeResult {
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(Ok(connection)) => CapellaRealtimeResult {
+            connection: Box::into_raw(Box::new(connection)),
+            error: ptr::null_mut(),
+        },
+        Ok(Err(error)) => CapellaRealtimeResult {
+            connection: ptr::null_mut(),
+            error: owned_string(error),
+        },
+        Err(payload) => CapellaRealtimeResult {
+            connection: ptr::null_mut(),
+            error: owned_string(format!("Capella panicked: {}", panic_message(payload))),
+        },
+    }
+}
+
+fn realtime_runtime<E>(
+    connect: impl FnOnce(&tokio::runtime::Runtime) -> Result<RealtimeConnection, E>,
+) -> Result<CapellaRealtime, String>
+where
+    E: std::fmt::Display,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not create Tokio runtime: {error}"))?;
+    let inner = connect(&runtime).map_err(|error| error.to_string())?;
+    Ok(CapellaRealtime { inner, runtime })
+}
+
 fn ffi_client_result(
     action: impl FnOnce() -> Result<CapellaClient, String>,
 ) -> CapellaClientResult {
@@ -1410,6 +1934,32 @@ unsafe fn required_anizm_client<'a>(
     client: *mut CapellaAnizmClient,
 ) -> Result<&'a CapellaAnizmClient, String> {
     unsafe { client.as_ref() }.ok_or_else(|| "Anizm client cannot be null".to_owned())
+}
+
+unsafe fn required_realtime<'a>(
+    connection: *mut CapellaRealtime,
+) -> Result<&'a CapellaRealtime, String> {
+    unsafe { connection.as_ref() }.ok_or_else(|| "real-time connection cannot be null".to_owned())
+}
+
+unsafe fn endpoint_options(value: *const c_char) -> Result<EndpointOptions, String> {
+    let value = unsafe { optional_string(value, "options_json") }?.unwrap_or("");
+    EndpointOptions::from_json(value).map_err(|error| error.to_string())
+}
+
+unsafe fn realtime_args(value: *const c_char) -> Result<Vec<Value>, String> {
+    let Some(value) = (unsafe { optional_string(value, "args_json") })? else {
+        return Ok(Vec::new());
+    };
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(value)
+        .map_err(|error| format!("invalid real-time arguments JSON: {error}"))?;
+    Ok(match value {
+        Value::Array(values) => values,
+        value => vec![value],
+    })
 }
 
 unsafe fn required_string<'a>(value: *const c_char, name: &str) -> Result<&'a str, String> {

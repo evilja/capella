@@ -5,7 +5,13 @@
 //! refreshes it once after an authentication rejection, and leaves persistent
 //! session storage to the embedding application.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+pub mod endpoints;
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use reqwest::{
     Method, StatusCode, Url,
@@ -16,9 +22,58 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::http::{
+    EndpointAuth, EndpointBody, EndpointError, EndpointOptions, EndpointResponse, EndpointSpec,
+    apply_endpoint_options, decode_endpoint_response, endpoint_url, find_endpoint, same_origin,
+};
+
+pub use endpoints::ENDPOINTS;
+
 const DEFAULT_BASE: &str = "https://animecix.tv/";
+const DEFAULT_GATEWAY: &str = "https://gw.animecix.tv/";
 const BOOTSTRAP_PATH: &str = "secure/translators";
 const LOGIN_PATH: &str = "secure/auth/login";
+
+/// Events accepted by AnimeciX's live Socket.IO gateway.
+pub const LIVE_CLIENT_EVENTS: &[&str] = &[
+    "loginViaWeb",
+    "joinLive",
+    "switchTranslator",
+    "liveMessage",
+    "deleteLiveMessage",
+    "pauseLiveChat",
+    "resumeLiveChat",
+    "banLiveUser",
+    "unbanLiveUser",
+    "setLiveCooldown",
+    "pinLiveMessage",
+    "unpinLiveMessage",
+    "adminSeekLive",
+    "leaveLive",
+];
+
+/// Events consumed from AnimeciX's live Socket.IO gateway.
+pub const LIVE_SERVER_EVENTS: &[&str] = &[
+    "login",
+    "connect",
+    "disconnect",
+    "liveJoined",
+    "liveVideoData",
+    "liveViewerCount",
+    "liveCountdown",
+    "liveStarted",
+    "liveEnded",
+    "liveResync",
+    "liveChatBatch",
+    "liveChatPaused",
+    "liveChatCooldown",
+    "liveMessageDeleted",
+    "liveMessagePinned",
+    "liveMessageUnpinned",
+    "liveUserPurged",
+    "liveBanned",
+    "liveError",
+];
 
 /// Errors produced by the AnimeciX client.
 #[derive(Debug, Error)]
@@ -40,6 +95,12 @@ pub enum Error {
 
     #[error("invalid AnimeciX input: {0}")]
     InvalidInput(String),
+
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
+
+    #[error("AnimeciX real-time connection failed: {0}")]
+    Realtime(#[from] crate::realtime::Error),
 }
 
 /// TMDB media type accepted by AnimeciX's import route.
@@ -186,6 +247,8 @@ pub struct AnimeciXClientBuilder {
     credentials: Option<Credentials>,
     session: Option<SessionTokens>,
     base_url: Option<Url>,
+    gateway_url: Option<Url>,
+    allow_empty_bearer: bool,
 }
 
 impl AnimeciXClientBuilder {
@@ -215,8 +278,14 @@ impl AnimeciXClientBuilder {
         self
     }
 
+    /// Override the Socket.IO live gateway origin.
+    pub fn gateway_url(mut self, gateway_url: Url) -> Self {
+        self.gateway_url = Some(gateway_url);
+        self
+    }
+
     pub fn build(self) -> Result<AnimeciXClient, Error> {
-        if self.bearer_token.trim().is_empty() {
+        if self.bearer_token.trim().is_empty() && !self.allow_empty_bearer {
             return Err(Error::InvalidInput(
                 "AnimeciX bearer token cannot be empty".to_owned(),
             ));
@@ -243,6 +312,16 @@ impl AnimeciXClientBuilder {
                 "AnimeciX base URL must be an absolute HTTP(S) URL".to_owned(),
             ));
         }
+        let gateway_url = self
+            .gateway_url
+            .unwrap_or_else(|| Url::parse(DEFAULT_GATEWAY).expect("valid AnimeciX gateway URL"));
+        if !matches!(gateway_url.scheme(), "http" | "https" | "ws" | "wss")
+            || gateway_url.host_str().is_none()
+        {
+            return Err(Error::InvalidInput(
+                "AnimeciX gateway URL must be an absolute HTTP(S) or WS(S) URL".to_owned(),
+            ));
+        }
         let http = reqwest::Client::builder()
             .use_native_tls()
             .redirect(reqwest::redirect::Policy::none())
@@ -254,6 +333,7 @@ impl AnimeciXClientBuilder {
             inner: Arc::new(Inner {
                 http,
                 base_url,
+                gateway_url,
                 bearer_token: self.bearer_token,
                 credentials: self.credentials,
                 session: Mutex::new(self.session),
@@ -275,6 +355,8 @@ impl AnimeciXClient {
             credentials: None,
             session: None,
             base_url: None,
+            gateway_url: None,
+            allow_empty_bearer: false,
         }
     }
 
@@ -282,6 +364,25 @@ impl AnimeciXClient {
     /// session supplied through the builder.
     pub fn new(bearer_token: impl Into<String>) -> Result<Self, Error> {
         Self::builder(bearer_token).build()
+    }
+
+    /// Construct an anonymous client for public `/api/v1` and web reads.
+    pub fn anonymous() -> Result<Self, Error> {
+        let mut builder = Self::builder("");
+        builder.allow_empty_bearer = true;
+        builder.build()
+    }
+
+    /// Construct a session client without a personal access token. This is
+    /// sufficient for normal authenticated web/account routes; integrations
+    /// that publish should prefer [`Self::with_credentials`].
+    pub fn with_web_credentials(
+        email: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let mut builder = Self::builder("").credentials(email, password);
+        builder.allow_empty_bearer = true;
+        builder.build()
     }
 
     /// Construct a client that can create and refresh its web session.
@@ -316,6 +417,82 @@ impl AnimeciXClient {
     /// storage.
     pub async fn session_tokens(&self) -> Result<SessionTokens, Error> {
         self.ensure_session().await
+    }
+
+    /// Every HTTP route documented in `ACIX_API.md`.
+    pub const fn endpoint_catalog() -> &'static [EndpointSpec] {
+        ENDPOINTS
+    }
+
+    /// Execute one route from [`Self::endpoint_catalog`].
+    ///
+    /// Endpoint keys have the exact form `METHOD /path/{parameter}`. Path
+    /// placeholders, query values, JSON/form/multipart bodies, and response
+    /// overrides are supplied through [`EndpointOptions`]. Authentication is
+    /// selected by the catalog and can be overridden for deployment-specific
+    /// permission changes.
+    pub async fn request_endpoint(
+        &self,
+        key: &str,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let endpoint = find_endpoint(ENDPOINTS, key).ok_or_else(|| {
+            EndpointError::InvalidInput(format!("unknown AnimeciX endpoint `{key}`"))
+        })?;
+        self.execute_endpoint(endpoint, options).await
+    }
+
+    /// Connect and authenticate the AnimeciX live Socket.IO gateway. All
+    /// documented moderation/control events can be sent with
+    /// [`crate::realtime::Connection::emit`].
+    pub async fn live_gateway(&self) -> Result<crate::realtime::Connection, Error> {
+        let response = self
+            .request_endpoint("GET /secure/gw-token", &EndpointOptions::default())
+            .await?;
+        let token = live_gateway_token(&response.body).ok_or_else(|| {
+            Error::InvalidResponse("gateway-token response did not contain a token".to_owned())
+        })?;
+        let headers = BTreeMap::from([
+            ("Origin".to_owned(), origin(&self.inner.base_url)),
+            ("Referer".to_owned(), self.inner.base_url.to_string()),
+        ]);
+        let connection =
+            crate::realtime::Connection::socket_io(self.inner.gateway_url.as_str(), &headers)
+                .await?;
+        connection
+            .emit("loginViaWeb", &[Value::String(token)])
+            .await?;
+        Ok(connection)
+    }
+
+    /// Connect, authenticate, wait for the gateway login event, and join one
+    /// live event/translator room.
+    pub async fn join_live(
+        &self,
+        event_id: Value,
+        translator_id: Value,
+    ) -> Result<crate::realtime::Connection, Error> {
+        let connection = self.live_gateway().await?;
+        loop {
+            let event = connection
+                .next_timeout(Duration::from_secs(20))
+                .await
+                .ok_or_else(|| Error::Authentication("live gateway login timed out".to_owned()))?;
+            match event.event.as_deref() {
+                Some("login") | Some("connect") => break,
+                Some("liveError") | Some("error") => {
+                    return Err(Error::Authentication(format!(
+                        "live gateway rejected login: {}",
+                        event.data
+                    )));
+                }
+                _ => {}
+            }
+        }
+        connection
+            .emit("joinLive", &[event_id, translator_id])
+            .await?;
+        Ok(connection)
     }
 
     /// Search through the public/personal-token API.
@@ -447,6 +624,160 @@ impl AnimeciXClient {
         })
     }
 
+    async fn execute_endpoint(
+        &self,
+        endpoint: &EndpointSpec,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let auth = options.auth.unwrap_or(endpoint.auth);
+        if matches!(
+            auth,
+            EndpointAuth::Gateway | EndpointAuth::OptionalUser | EndpointAuth::User
+        ) {
+            return Err(EndpointError::InvalidInput(format!(
+                "authentication mode {auth:?} does not apply to AnimeciX"
+            ))
+            .into());
+        }
+        let url = endpoint_url(&self.inner.base_url, endpoint.path, &options.path_params)?;
+        if !same_origin(&url, &self.inner.base_url)
+            && matches!(
+                auth,
+                EndpointAuth::Token
+                    | EndpointAuth::Xsrf
+                    | EndpointAuth::OptionalSession
+                    | EndpointAuth::Session
+                    | EndpointAuth::Role
+            )
+        {
+            return Err(EndpointError::InvalidInput(
+                "AnimeciX credentials cannot be sent to a cross-origin endpoint".to_owned(),
+            )
+            .into());
+        }
+        let attempts = if matches!(auth, EndpointAuth::Session | EndpointAuth::Role)
+            && !is_legacy_get_mutation(endpoint.path, endpoint.method)
+        {
+            2
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            let session = match auth {
+                EndpointAuth::Session | EndpointAuth::Role => Some(self.ensure_session().await?),
+                EndpointAuth::OptionalSession => self.inner.session.lock().await.clone(),
+                _ => None,
+            };
+            let xsrf = if auth == EndpointAuth::Xsrf {
+                Some(self.bootstrap_xsrf().await?)
+            } else {
+                None
+            };
+
+            let mut request = self
+                .inner
+                .http
+                .request(endpoint.method.into(), url.clone())
+                .header(ACCEPT, "application/json, text/plain, text/html, */*");
+            if matches!(
+                auth,
+                EndpointAuth::Token | EndpointAuth::Session | EndpointAuth::Role
+            ) && !self.inner.bearer_token.is_empty()
+            {
+                request =
+                    request.header(AUTHORIZATION, format!("Bearer {}", self.inner.bearer_token));
+            }
+            if let Some(session) = &session {
+                request = request.header(COOKIE, cookie_header(session));
+                if !endpoint.method.is_safe() {
+                    request = request.header("X-XSRF-TOKEN", percent_decode(&session.xsrf_token));
+                }
+            } else if let Some(xsrf) = &xsrf {
+                request = request
+                    .header(COOKIE, format!("XSRF-TOKEN={xsrf}"))
+                    .header("X-XSRF-TOKEN", percent_decode(xsrf));
+            }
+            if !endpoint.method.is_safe() {
+                request = request.header(ORIGIN, origin(&self.inner.base_url)).header(
+                    REFERER,
+                    options
+                        .referer
+                        .as_deref()
+                        .unwrap_or(self.inner.base_url.as_str()),
+                );
+            }
+            request = apply_endpoint_options(request, options)?;
+            let response = request.send().await?;
+            let status = response.status();
+            let response_xsrf = response
+                .cookies()
+                .find(|cookie| cookie.name() == "XSRF-TOKEN")
+                .map(|cookie| cookie.value().to_owned())
+                .or_else(|| xsrf.clone());
+            let response_sid = response
+                .cookies()
+                .find(|cookie| cookie.name() == "connect.sid")
+                .map(|cookie| cookie.value().to_owned());
+
+            let rejected_session = matches!(auth, EndpointAuth::Session | EndpointAuth::Role)
+                && matches!(status.as_u16(), 401 | 403 | 419);
+            if rejected_session {
+                if let Some(session) = &session {
+                    self.clear_session(session).await;
+                }
+                if attempt + 1 < attempts {
+                    continue;
+                }
+            }
+
+            if !rejected_session {
+                if let Some(current) = session {
+                    if let Some(xsrf_token) = response_xsrf {
+                        let mut stored = self.inner.session.lock().await;
+                        if stored
+                            .as_ref()
+                            .is_some_and(|value| value.connect_sid == current.connect_sid)
+                        {
+                            *stored = Some(SessionTokens {
+                                connect_sid: current.connect_sid,
+                                xsrf_token,
+                            });
+                        }
+                    }
+                } else if let (Some(connect_sid), Some(xsrf_token)) = (response_sid, response_xsrf)
+                {
+                    *self.inner.session.lock().await = Some(SessionTokens {
+                        connect_sid,
+                        xsrf_token,
+                    });
+                }
+            }
+
+            let mut allowed = options.allow_status.clone();
+            if status.is_redirection() {
+                allowed.push(status.as_u16());
+            }
+            let decoded = decode_endpoint_response(
+                response,
+                options.response.unwrap_or(endpoint.response),
+                &allowed,
+            )
+            .await?;
+            if same_origin(&url, &self.inner.base_url)
+                && decoded
+                    .headers
+                    .get("content-type")
+                    .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"))
+            {
+                return Err(Error::InvalidResponse(
+                    "API route returned SPA/HTML content".to_owned(),
+                ));
+            }
+            return Ok(decoded);
+        }
+        unreachable!("AnimeciX endpoint retry loop always returns")
+    }
+
     async fn ensure_session(&self) -> Result<SessionTokens, Error> {
         let mut session = self.inner.session.lock().await;
         if let Some(session) = session.as_ref() {
@@ -463,26 +794,7 @@ impl AnimeciXClient {
             .credentials
             .as_ref()
             .ok_or(Error::CredentialsRequired)?;
-        let response = self
-            .inner
-            .http
-            .get(self.url(BOOTSTRAP_PATH)?)
-            .header(ACCEPT, "application/json, text/plain, */*")
-            .send()
-            .await?;
-        let status = response.status();
-        let mut xsrf_token = response
-            .cookies()
-            .find(|cookie| cookie.name() == "XSRF-TOKEN")
-            .map(|cookie| cookie.value().to_owned())
-            .unwrap_or_default();
-        if !status.is_success() || xsrf_token.is_empty() {
-            return Err(Error::Authentication(format!(
-                "XSRF bootstrap returned {status} (token present: {})",
-                !xsrf_token.is_empty()
-            )));
-        }
-
+        let mut xsrf_token = self.bootstrap_xsrf().await?;
         let response = self
             .inner
             .http
@@ -525,6 +837,29 @@ impl AnimeciXClient {
             connect_sid,
             xsrf_token,
         })
+    }
+
+    async fn bootstrap_xsrf(&self) -> Result<String, Error> {
+        let response = self
+            .inner
+            .http
+            .get(self.url(BOOTSTRAP_PATH)?)
+            .header(ACCEPT, "application/json, text/plain, */*")
+            .send()
+            .await?;
+        let status = response.status();
+        let xsrf_token = response
+            .cookies()
+            .find(|cookie| cookie.name() == "XSRF-TOKEN")
+            .map(|cookie| cookie.value().to_owned())
+            .unwrap_or_default();
+        if !status.is_success() || xsrf_token.is_empty() {
+            return Err(Error::Authentication(format!(
+                "XSRF bootstrap returned {status} (token present: {})",
+                !xsrf_token.is_empty()
+            )));
+        }
+        Ok(xsrf_token)
     }
 
     async fn clear_session(&self, rejected: &SessionTokens) {
@@ -610,6 +945,7 @@ impl AnimeciXClient {
 struct Inner {
     http: reqwest::Client,
     base_url: Url,
+    gateway_url: Url,
     bearer_token: String,
     credentials: Option<Credentials>,
     session: Mutex<Option<SessionTokens>>,
@@ -643,6 +979,43 @@ async fn response_value(response: reqwest::Response) -> Result<Value, Error> {
     Ok(Value::String(
         String::from_utf8_lossy(&bytes).trim().to_owned(),
     ))
+}
+
+fn is_legacy_get_mutation(path: &str, method: crate::http::HttpMethod) -> bool {
+    method == crate::http::HttpMethod::Get
+        && (path.ends_with("/delete")
+            || path.ends_with("/like")
+            || path.ends_with("/dislike")
+            || path.ends_with("/unlike")
+            || path.ends_with("/undislike")
+            || path.starts_with("/secure/delete_episode_report/")
+            || path == "/secure/history/delete-all-titles"
+            || path.starts_with("/secure/multishare/move")
+            || path.starts_with("/secure/multishare/remove")
+            || path.starts_with("/secure/update-episode-release-date/")
+            || path.starts_with("/secure/users/set-best-anime/"))
+}
+
+fn live_gateway_token(body: &EndpointBody) -> Option<String> {
+    match body {
+        EndpointBody::Text(value) => (!value.trim().is_empty()).then(|| value.trim().to_owned()),
+        EndpointBody::Json(Value::String(value)) => {
+            (!value.trim().is_empty()).then(|| value.trim().to_owned())
+        }
+        EndpointBody::Json(value) => ["token", "gwToken", "gatewayToken"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .or_else(|| value.get("data").and_then(Value::as_str))
+            .or_else(|| {
+                value.get("data").and_then(|data| {
+                    ["token", "gwToken", "gatewayToken"]
+                        .iter()
+                        .find_map(|key| data.get(*key).and_then(Value::as_str))
+                })
+            })
+            .map(str::to_owned),
+        _ => None,
+    }
 }
 
 fn cookie_header(session: &SessionTokens) -> String {
@@ -859,6 +1232,19 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_endpoint_catalog_is_unique() {
+        assert_eq!(ENDPOINTS.len(), 338);
+        let keys = ENDPOINTS
+            .iter()
+            .map(|endpoint| endpoint.key)
+            .collect::<HashSet<_>>();
+        assert_eq!(keys.len(), ENDPOINTS.len());
+        assert!(keys.contains("GET /api/v1/titles"));
+        assert!(keys.contains("POST /secure/access-tokens"));
+        assert!(keys.contains("GET https://gw.animecix.tv/rooms"));
+    }
 
     #[test]
     fn exact_mal_search_parsing_preserves_raw() {

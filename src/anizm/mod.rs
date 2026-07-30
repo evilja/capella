@@ -5,6 +5,8 @@
 //! forms. Publishing responses intentionally retain their text/HTML body
 //! because the production endpoints do not use one stable response format.
 
+pub mod endpoints;
+
 use std::{sync::Arc, time::Duration};
 
 use reqwest::{
@@ -18,6 +20,13 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
+
+use crate::http::{
+    EndpointAuth, EndpointError, EndpointOptions, EndpointResponse, EndpointSpec, ResponseHint,
+    apply_endpoint_options, decode_endpoint_response, endpoint_url, find_endpoint, same_origin,
+};
+
+pub use endpoints::ENDPOINTS;
 
 const DEFAULT_BASE: &str = "https://anizm.net/";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
@@ -52,6 +61,9 @@ pub enum Error {
 
     #[error("Anizm page did not contain {0}")]
     MissingPageField(&'static str),
+
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
 }
 
 /// One result from Anizm's public anime search endpoint.
@@ -203,6 +215,7 @@ impl AnizmClientBuilder {
                 base_url,
                 credentials: self.credentials,
                 auth: Mutex::new(AuthState::default()),
+                public_csrf: Mutex::new(None),
                 // FanEkle/VideoEkle selectors retain intermediate state in the
                 // Laravel session. Do not interleave two workflows.
                 workflow: Mutex::new(()),
@@ -238,6 +251,25 @@ impl AnizmClient {
     /// Log in now instead of waiting for the first staff operation.
     pub async fn authenticate(&self) -> Result<(), Error> {
         self.ensure_authenticated().await.map(|_| ())
+    }
+
+    /// Every HTTP route documented in `ANIZM_API.md`, including the documented
+    /// mirrors, presence service, and first-party analytics endpoint.
+    pub const fn endpoint_catalog() -> &'static [EndpointSpec] {
+        ENDPOINTS
+    }
+
+    /// Execute one complete-catalog route with browser cookies, CSRF, and
+    /// login behavior selected from its endpoint specification.
+    pub async fn request_endpoint(
+        &self,
+        key: &str,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let endpoint = find_endpoint(ENDPOINTS, key).ok_or_else(|| {
+            EndpointError::InvalidInput(format!("unknown Anizm endpoint `{key}`"))
+        })?;
+        self.execute_endpoint(endpoint, options).await
     }
 
     /// Search the public catalog using Anizm's detailed search mode.
@@ -490,6 +522,181 @@ impl AnizmClient {
             .map(MutationResponse::from)
     }
 
+    async fn execute_endpoint(
+        &self,
+        endpoint: &EndpointSpec,
+        options: &EndpointOptions,
+    ) -> Result<EndpointResponse, Error> {
+        let mut effective = options.clone();
+        if endpoint.path == "/yetkiliislemleri/engellenen-istekler/{logId}"
+            && endpoint.method == crate::http::HttpMethod::Post
+        {
+            effective
+                .form
+                .entry("_method".to_owned())
+                .or_insert_with(|| Value::String("DELETE".to_owned()));
+        }
+        let options = &effective;
+        let auth = options.auth.unwrap_or(endpoint.auth);
+        if matches!(
+            auth,
+            EndpointAuth::Token
+                | EndpointAuth::Gateway
+                | EndpointAuth::OptionalUser
+                | EndpointAuth::User
+        ) {
+            return Err(EndpointError::InvalidInput(format!(
+                "authentication mode {auth:?} does not apply to Anizm"
+            ))
+            .into());
+        }
+        let url = endpoint_url(&self.inner.base_url, endpoint.path, &options.path_params)?;
+        if !same_origin(&url, &self.inner.base_url)
+            && matches!(
+                auth,
+                EndpointAuth::Xsrf | EndpointAuth::Session | EndpointAuth::Role
+            )
+        {
+            return Err(EndpointError::InvalidInput(
+                "Anizm credentials cannot be sent to a cross-origin endpoint".to_owned(),
+            )
+            .into());
+        }
+        let attempts = if matches!(
+            auth,
+            EndpointAuth::Xsrf | EndpointAuth::Session | EndpointAuth::Role
+        ) && !is_legacy_get_mutation(endpoint.path, endpoint.method)
+        {
+            2
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            let csrf = match auth {
+                EndpointAuth::Session | EndpointAuth::Role => {
+                    Some(self.ensure_authenticated().await?)
+                }
+                EndpointAuth::Xsrf => Some(self.ensure_public_csrf().await?),
+                _ => None,
+            };
+            let mut request = self
+                .inner
+                .http
+                .request(endpoint.method.into(), url.clone())
+                .header(
+                    ACCEPT,
+                    match options.response.unwrap_or(endpoint.response) {
+                        ResponseHint::Json => "application/json, text/javascript, */*; q=0.01",
+                        _ => "text/html,application/json,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    },
+                );
+            let referer = self.endpoint_referer(options)?;
+            request = request.header(REFERER, &referer);
+            if !endpoint.method.is_safe() {
+                request = request.header("Origin", origin(&self.inner.base_url));
+            }
+            if !endpoint.method.is_safe()
+                || !matches!(
+                    options.response.unwrap_or(endpoint.response),
+                    ResponseHint::Text
+                )
+            {
+                request = request.header("X-Requested-With", "XMLHttpRequest");
+            }
+            if let Some(csrf) = &csrf {
+                request = request.header("X-CSRF-TOKEN", csrf);
+            }
+            let mut request_options = options.clone();
+            if let Some(csrf) = &csrf
+                && (!request_options.form.is_empty() || !request_options.files.is_empty())
+            {
+                request_options
+                    .form
+                    .entry("_token".to_owned())
+                    .or_insert_with(|| Value::String(csrf.clone()));
+            }
+            request = apply_endpoint_options(request, &request_options)?;
+            let response = request.send().await?;
+            let status = response.status();
+            if is_auth_failure(&response) {
+                match auth {
+                    EndpointAuth::Session | EndpointAuth::Role => self.invalidate_auth().await,
+                    EndpointAuth::Xsrf => *self.inner.public_csrf.lock().await = None,
+                    _ => {}
+                }
+                if attempt + 1 < attempts
+                    && matches!(
+                        auth,
+                        EndpointAuth::Xsrf | EndpointAuth::Session | EndpointAuth::Role
+                    )
+                {
+                    continue;
+                }
+            }
+            if endpoint.path == "/girisyap" && endpoint.method.as_str() == "POST" {
+                let accepted = status.is_success()
+                    || (status.is_redirection()
+                        && response
+                            .headers()
+                            .get(LOCATION)
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|location| !location.contains("girisyap")));
+                if accepted {
+                    let mut state = self.inner.auth.lock().await;
+                    state.authenticated = true;
+                    state.csrf = csrf.clone();
+                }
+            } else if endpoint.path == "/cikisyap" || endpoint.path == "/logout" {
+                self.invalidate_auth().await;
+            }
+            let mut allowed = options.allow_status.clone();
+            if status.is_redirection() {
+                allowed.push(status.as_u16());
+            }
+            return decode_endpoint_response(
+                response,
+                options.response.unwrap_or(endpoint.response),
+                &allowed,
+            )
+            .await
+            .map_err(Error::from);
+        }
+        unreachable!("Anizm endpoint retry loop always returns")
+    }
+
+    fn endpoint_referer(&self, options: &EndpointOptions) -> Result<String, Error> {
+        match options.referer.as_deref() {
+            Some(value) if value.starts_with("http://") || value.starts_with("https://") => {
+                Ok(value.to_owned())
+            }
+            Some(value) => Ok(self.url(value.trim_start_matches('/'))?.to_string()),
+            None => Ok(self.inner.base_url.to_string()),
+        }
+    }
+
+    async fn ensure_public_csrf(&self) -> Result<String, Error> {
+        if let Some(token) = self.inner.public_csrf.lock().await.clone() {
+            return Ok(token);
+        }
+        if let Some(token) = self.inner.auth.lock().await.csrf.clone() {
+            return Ok(token);
+        }
+        let response = self
+            .inner
+            .http
+            .get(self.inner.base_url.clone())
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .send()
+            .await?;
+        let html = checked_text(response, &[]).await?;
+        let token = csrf_token(&html).ok_or(Error::MissingPageField("a public CSRF token"))?;
+        *self.inner.public_csrf.lock().await = Some(token.clone());
+        Ok(token)
+    }
+
     async fn video_episode_stage(&self, anime_id: u64) -> Result<String, Error> {
         let response = self
             .authenticated_form(
@@ -695,6 +902,7 @@ struct Inner {
     base_url: Url,
     credentials: Option<Credentials>,
     auth: Mutex<AuthState>,
+    public_csrf: Mutex<Option<String>>,
     workflow: Mutex<()>,
 }
 
@@ -799,6 +1007,11 @@ fn is_auth_failure(response: &reqwest::Response) -> bool {
                 .get(LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|location| location.contains("girisyap")))
+}
+
+fn is_legacy_get_mutation(path: &str, method: crate::http::HttpMethod) -> bool {
+    method == crate::http::HttpMethod::Get
+        && (path.ends_with("/takipet") || path.ends_with("/takiptencikar") || path == "/cikisyap")
 }
 
 fn origin(url: &Url) -> String {
@@ -998,6 +1211,19 @@ fn validate_video_create(request: &VideoCreate) -> Result<(), Error> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn complete_endpoint_catalog_is_unique() {
+        assert_eq!(ENDPOINTS.len(), 106);
+        let keys = ENDPOINTS
+            .iter()
+            .map(|endpoint| endpoint.key)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(keys.len(), ENDPOINTS.len());
+        assert!(keys.contains("GET /searchAnime"));
+        assert!(keys.contains("POST /comments"));
+        assert!(keys.contains("POST /VideoEkle_js2"));
+    }
 
     #[test]
     fn extracts_csrf_from_meta_or_input() {

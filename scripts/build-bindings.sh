@@ -69,7 +69,8 @@ if (typeof binding.AnimeciXClient !== 'function') {
   throw new Error('AnimeciXClient export is missing')
 }
 for (const method of [
-  'authenticate', 'search', 'resolveMalId', 'translators', 'importTmdb',
+  'authenticate', 'endpoints', 'request', 'liveGateway', 'joinLive',
+  'search', 'resolveMalId', 'translators', 'importTmdb',
   'publishMultishare', 'publishMultiple',
 ]) {
   if (typeof binding.AnimeciXClient.prototype[method] !== 'function') {
@@ -80,7 +81,7 @@ if (typeof binding.AnizmClient !== 'function') {
   throw new Error('AnizmClient export is missing')
 }
 for (const method of [
-  'authenticate', 'search', 'publishingCatalog', 'episodesForAnime',
+  'authenticate', 'endpoints', 'request', 'search', 'publishingCatalog', 'episodesForAnime',
   'translationRelations', 'importAnime', 'addEpisode', 'addTranslation',
   'addVideo',
 ]) {
@@ -92,6 +93,8 @@ if (typeof binding.gatewayToken !== 'function') {
   throw new Error('gatewayToken export is missing')
 }
 for (const method of [
+  'endpoints', 'request', 'streamEndpoint', 'latestEpisodeGateway', 'watchTogether',
+  'createWatchTogether', 'joinWatchTogether', 'notificationStream', 'aiSearchStream',
   'publicFansubs', 'availableFansubs', 'currentUser', 'fansub',
   'createFansub', 'updateFansub', 'fansubMembers', 'addFansubMember',
   'updateFansubMemberRole', 'removeFansubMember', 'season', 'episode',
@@ -100,6 +103,18 @@ for (const method of [
   if (typeof binding.OpenAnimeClient.prototype[method] !== 'function') {
     throw new Error(`${method} export is missing`)
   }
+}
+if (typeof binding.RealtimeConnection !== 'function') {
+  throw new Error('RealtimeConnection export is missing')
+}
+if (new binding.AnimeciXClient('').endpoints().length < 300) {
+  throw new Error('AnimeciX endpoint catalog is incomplete')
+}
+if (new binding.AnizmClient().endpoints().length < 100) {
+  throw new Error('Anizm endpoint catalog is incomplete')
+}
+if (new binding.OpenAnimeClient().endpoints().length < 100) {
+  throw new Error('OpenAnime endpoint catalog is incomplete')
 }
 if (binding.detectPlayerProvider('https://drive.google.com/file/d/example') !== 7) {
   throw new Error('provider detection smoke check failed')

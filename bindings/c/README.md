@@ -94,6 +94,26 @@ request shapes are documented alongside their declarations in the generated
 header. Mutation results are JSON objects containing numeric `status` and the
 unstructured text/HTML `body` returned by Anizm.
 
-The caller must not free any client type while another thread is using it.
-All functions catch Rust panics before they reach C, but invalid or
-already-freed pointers remain caller errors.
+## Complete endpoint and real-time APIs
+
+Each service exposes its generated route catalog and one portable executor:
+
+- `capella_client_endpoints` / `capella_client_request` (OpenAnime)
+- `capella_animecix_client_endpoints` / `capella_animecix_client_request`
+- `capella_anizm_client_endpoints` / `capella_anizm_client_request`
+
+The endpoint key is the catalog's `key` field, such as
+`GET /anime/{slug}`. The optional options JSON uses camelCase fields:
+`pathParams`, `query`, `body`, `form`, `files`, `bodyBase64`, `contentType`,
+`headers`, `auth`, `referer`, `response`, `timeoutMs`, and `allowStatus`. Multipart file
+content is standard Base64. Responses preserve status, final URL, safe headers,
+and a tagged JSON/text/Base64 body.
+
+Real-time connect functions return `CapellaRealtimeResult`. Consume events
+with `capella_realtime_next`, emit any documented Socket.IO event with
+`capella_realtime_emit`, or send raw WebSocket JSON/text. Release the handle
+with `capella_realtime_free`. A zero receive timeout waits indefinitely.
+
+The caller must not free any client or real-time handle while another thread
+is using it. All functions catch Rust panics before they reach C, but invalid
+or already-freed pointers remain caller errors.

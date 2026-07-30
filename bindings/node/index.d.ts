@@ -1,3 +1,64 @@
+export type EndpointAuth =
+  | 'none' | 'public' | 'token' | 'xsrf' | 'optional-session' | 'session'
+  | 'role' | 'gateway' | 'optional-user' | 'user' | 'external'
+
+export type RequestEncoding =
+  | 'none' | 'query' | 'json' | 'form' | 'multipart' | 'binary' | 'dynamic'
+export type ResponseHint = 'auto' | 'json' | 'text' | 'binary' | 'stream'
+
+export interface EndpointSpec {
+  key: string
+  method: string
+  path: string
+  auth: EndpointAuth
+  request: RequestEncoding
+  response: ResponseHint
+  description: string
+}
+
+export interface UploadFile {
+  fieldName: string
+  fileName: string
+  contentType?: string
+  /** Standard Base64 file content. */
+  dataBase64: string
+}
+
+export interface EndpointOptions {
+  pathParams?: Record<string, string>
+  query?: Record<string, string | number | boolean | Array<string | number | boolean> | null>
+  body?: unknown
+  form?: Record<string, string | number | boolean | Array<string | number | boolean> | null>
+  files?: UploadFile[]
+  bodyBase64?: string
+  contentType?: string
+  headers?: Record<string, string>
+  auth?: EndpointAuth
+  referer?: string
+  response?: ResponseHint
+  timeoutMs?: number
+  allowStatus?: number[]
+}
+
+export interface RealtimeEvent {
+  transport: 'websocket' | 'socket-io' | 'sse'
+  event?: string
+  data: unknown
+  id?: string
+}
+
+export class RealtimeConnection {
+  readonly transport: 'websocket' | 'socket-io' | 'sse'
+  /** JSON-encoded RealtimeEvent, or undefined on timeout/close. */
+  next(timeoutMs?: number): Promise<string | undefined>
+  /** argsJson is a positional JSON array, or one JSON value. */
+  emit(event: string, argsJson?: string): Promise<void>
+  sendJson(valueJson: string): Promise<void>
+  sendText(text: string): Promise<void>
+  sendBinaryBase64(dataBase64: string): Promise<void>
+  close(): Promise<void>
+}
+
 export interface Anime {
   id?: string
   slug: string
@@ -104,9 +165,14 @@ export interface AnimeciXVideoPayload {
 }
 
 export class AnimeciXClient {
-  /** Email and password must either both be supplied or both omitted. */
+  /** Pass an empty token for public/session-only use. Credentials are paired. */
   constructor(bearerToken: string, email?: string, password?: string)
   authenticate(): Promise<void>
+  endpoints(): EndpointSpec[]
+  /** Returns a JSON-encoded EndpointResponse. */
+  request(endpoint: string, optionsJson?: string): Promise<string>
+  liveGateway(): Promise<RealtimeConnection>
+  joinLive(eventId: string, translatorId: string): Promise<RealtimeConnection>
   search(query: string, limit?: number): Promise<AnimeciXSearchHit[]>
   resolveMalId(query: string, malId: number): Promise<AnimeciXSearchHit | undefined>
   translators(): Promise<AnimeciXTranslatorTemplate[]>
@@ -186,8 +252,12 @@ export interface AnizmVideoCreate {
 }
 
 export class AnizmClient {
-  constructor(email: string, password: string)
+  /** Omit credentials for public catalog routes. */
+  constructor(email?: string, password?: string)
   authenticate(): Promise<void>
+  endpoints(): EndpointSpec[]
+  /** Returns a JSON-encoded EndpointResponse. */
+  request(endpoint: string, optionsJson?: string): Promise<string>
   search(query: string, page?: number): Promise<AnizmSearchPage>
   publishingCatalog(): Promise<AnizmPublishingCatalog>
   episodesForAnime(animeId: number): Promise<AnizmSelectOption[]>
@@ -202,6 +272,21 @@ export class OpenAnimeClient {
   /** Omit both parameters for an anonymous catalog-only client. */
   constructor(email?: string, password?: string)
   authenticate(): Promise<void>
+  endpoints(): EndpointSpec[]
+  /** Returns a JSON-encoded EndpointResponse. */
+  request(endpoint: string, optionsJson?: string): Promise<string>
+  streamEndpoint(endpoint: string, optionsJson?: string): Promise<RealtimeConnection>
+  latestEpisodeGateway(): Promise<RealtimeConnection>
+  watchTogether(): Promise<RealtimeConnection>
+  createWatchTogether(animeJson: string, timestamp: number): Promise<RealtimeConnection>
+  joinWatchTogether(
+    roomCode: string,
+    password: string | undefined,
+    animeJson: string,
+    timestamp: number,
+  ): Promise<RealtimeConnection>
+  notificationStream(): Promise<RealtimeConnection>
+  aiSearchStream(query: string, mode: string, challengeToken?: string): Promise<RealtimeConnection>
   search(query: string): Promise<AnimeSearchResult[]>
   anime(slug: string): Promise<Anime>
   publicFansubs(): Promise<Fansub[]>

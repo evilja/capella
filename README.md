@@ -4,9 +4,49 @@ Capella is a Rust client for common fansubbing websites and bindings for
 other languages. The main logic is implemented in Rust and includes the
 anti-scraping handshakes needed by supported services.
 
+## Complete endpoint API
+
+AnimeciX, Anizm, and OpenAnime expose complete catalogs generated from local,
+intentionally ignored references: `ACIX_API.md`, `ANIZM_API.md`, and
+`OPENANI_API.md`. The catalogs currently
+contain 338, 106, and 122 effective HTTP method/route pairs respectively. Each client
+provides `endpoint_catalog()` and `request_endpoint()`, while preserving the
+existing typed convenience methods:
+
+```rust,no_run
+use std::collections::BTreeMap;
+use capella::{EndpointOptions, openanime::OpenAnimeClient};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let client = OpenAnimeClient::new()?;
+let options = EndpointOptions {
+    path_params: BTreeMap::from([("slug".into(), "frieren".into())]),
+    ..EndpointOptions::default()
+};
+let response = client
+    .request_endpoint("GET /anime/{slug}", &options)
+    .await?;
+println!("{}: {:?}", response.status, response.body);
+# Ok(())
+# }
+```
+
+`EndpointOptions` supports encoded path parameters, repeated query fields,
+JSON, URL-encoded forms, multipart files (portable Base64 content), raw binary
+bodies, response-format/timeout overrides, referers, and explicitly allowed
+error statuses. Catalog authentication metadata selects AnimeciX bearer/session/XSRF,
+Anizm Laravel session/CSRF, or OpenAnime Vanguard/user-token behavior.
+Authentication retries remain centralized in each client.
+
+The complete real-time surface uses `realtime::Connection`: raw WebSocket,
+Engine.IO 4/Socket.IO event emission, and SSE event queues. AnimeciX provides
+`live_gateway`/`join_live`; OpenAnime provides `latest_episode_gateway`,
+`watch_together`, `notification_stream`, and `ai_search_stream`. Generic
+`emit`, `send_json`, and `next` methods cover all documented service events.
+
 ## AnimeciX client
 
-`animecix::AnimeciXClient` ports Pandora's exercised AnimeciX integration:
+`animecix::AnimeciXClient` includes Pandora's exercised typed AnimeciX integration:
 personal bearer authorization, Express login sessions, percent-decoded XSRF
 headers, exact MAL-ID resolution, TMDB import, translator templates, mixed
 multishare, and newline-list multiple publishing. Rejected sessions are
@@ -122,7 +162,7 @@ println!("duplicate release: {}", response.duplicate_release);
 
 ## Anizm client
 
-`anizm::AnizmClient` implements Anizm's Laravel website/session contract rather
+`anizm::AnizmClient` implements Anizm's complete Laravel website/session contract rather
 than pretending it is a stable REST API. It uses browser-compatible HTTP/2,
 keeps cookies and CSRF tokens synchronized, retries an expired login once, and
 serializes the stateful `FanEkle`/`VideoEkle` fragment workflows so concurrent
@@ -173,8 +213,8 @@ OpenAnime client explicitly remains on rustls.
 
 ## OpenAnime client
 
-`openanime::OpenAnimeClient` is an async, cloneable client for catalog lookup
-and episode-source publishing. It automatically:
+`openanime::OpenAnimeClient` is an async, cloneable client for the complete API,
+catalog lookup, and episode-source publishing. It automatically:
 
 - creates and rotates Vanguard sessions;
 - generates a fresh `Gateway-Token` proof for each request;
@@ -280,10 +320,12 @@ console.log(anime.slug)
 ```
 
 The Node methods are Promise-based and call the async Rust clients directly;
-`OpenAnimeClient`, `AnimeciXClient`, and `AnizmClient` are exported. The C ABI
-is synchronous and provides separate opaque handles for the services, each with a private
-Tokio runtime. See `bindings/c/README.md` for ownership and publishing
-examples.
+`OpenAnimeClient`, `AnimeciXClient`, `AnizmClient`, and `RealtimeConnection`
+are exported. Every service client exposes `endpoints()` and `request()` for
+its full HTTP catalog. The C ABI offers equivalent `*_endpoints` and
+`*_request` functions plus an opaque `CapellaRealtime` event handle. It is
+synchronous and gives every service/real-time handle a private Tokio runtime.
+See `bindings/c/README.md` for ownership and publishing examples.
 
 ## OpenAnime Vanguard
 
