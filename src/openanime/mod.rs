@@ -322,9 +322,18 @@ pub struct OpenAnimeClientBuilder {
     jikan_base: Option<Url>,
     latest_gateway: Option<Url>,
     watch_together: Option<Url>,
+    user_agent: Option<String>,
 }
 
 impl OpenAnimeClientBuilder {
+    /// Send this `User-Agent` instead of [`crate::BROWSER_USER_AGENT`].
+    /// An empty value keeps the default.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        let user_agent = user_agent.into();
+        self.user_agent = Some(user_agent).filter(|value| !value.trim().is_empty());
+        self
+    }
+
     pub fn credentials(mut self, email: impl Into<String>, password: impl Into<String>) -> Self {
         self.credentials = Some(Credentials {
             email: email.into(),
@@ -359,6 +368,15 @@ impl OpenAnimeClientBuilder {
     }
 
     pub fn build(self) -> Result<OpenAnimeClient, Error> {
+        let user_agent = self
+            .user_agent
+            .as_deref()
+            .unwrap_or(crate::BROWSER_USER_AGENT)
+            .trim()
+            .to_owned();
+        reqwest::header::HeaderValue::from_str(&user_agent).map_err(|_| {
+            Error::InvalidInput("User-Agent contains characters an HTTP header cannot carry".to_owned())
+        })?;
         if let Some(credentials) = &self.credentials
             && (credentials.email.trim().is_empty() || credentials.password.is_empty())
         {
@@ -394,13 +412,13 @@ impl OpenAnimeClientBuilder {
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
-            .user_agent(crate::BROWSER_USER_AGENT)
+            .user_agent(user_agent.as_str())
             .default_headers(browser_headers())
             .build()?;
         let stream_http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(20))
-            .user_agent(crate::BROWSER_USER_AGENT)
+            .user_agent(user_agent.as_str())
             .default_headers(browser_headers())
             .build()?;
         Ok(OpenAnimeClient {
@@ -1828,6 +1846,13 @@ fn random_uuid() -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builder_accepts_a_custom_user_agent_and_rejects_a_broken_one() {
+        assert!(super::OpenAnimeClient::builder().user_agent("capella-kawari-caramel/0d52b4").build().is_ok());
+        assert!(super::OpenAnimeClient::builder().user_agent("").build().is_ok());
+        assert!(super::OpenAnimeClient::builder().user_agent("bad\nagent").build().is_err());
+    }
+
     #[test]
     fn cloudflare_block_page_reports_ray_and_ip() {
         let page = br#"<!DOCTYPE html><title>Attention Required! | Cloudflare</title>
