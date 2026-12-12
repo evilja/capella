@@ -1579,9 +1579,15 @@ async fn decode_response(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_ascii_lowercase().starts_with("application/json"))
         .unwrap_or(false);
+    let ray = response
+        .headers()
+        .get("cf-ray")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let bytes = response.bytes().await?;
     if !status.is_success() {
-        let message = api_message(&bytes, is_json);
+        let message = cloudflare_block_message(&bytes, ray.as_deref())
+            .unwrap_or_else(|| api_message(&bytes, is_json));
         return Err(Error::Api {
             service,
             status,
@@ -1603,6 +1609,33 @@ async fn decode_response(
             service,
             message: format!("invalid JSON: {error}"),
         })
+}
+
+// Cloudflare's block page is several kilobytes of HTML whose first 500
+// characters say nothing. What the site's owner needs to find and lift the
+// rule in Security -> Events is the Ray ID and the address Cloudflare saw.
+fn cloudflare_block_message(bytes: &[u8], ray: Option<&str>) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    if !text.contains("Attention Required! | Cloudflare") && !text.contains("cf-error-details") {
+        return None;
+    }
+    let between = |start: &str, end: &str| {
+        let from = text.find(start)? + start.len();
+        let len = text[from..].find(end)?;
+        Some(text[from..from + len].trim().to_owned()).filter(|value| !value.is_empty())
+    };
+    let ray = ray
+        .map(|ray| ray.to_owned())
+        .or_else(|| between("Cloudflare Ray ID: <strong class=\"font-semibold\">", "<"));
+    let ip = between("id=\"cf-footer-ip\">", "<");
+    let mut message = "blocked by the site's Cloudflare firewall".to_owned();
+    if let Some(ray) = ray {
+        message.push_str(&format!(", Ray ID {ray}"));
+    }
+    if let Some(ip) = ip {
+        message.push_str(&format!(", client IP {ip}"));
+    }
+    Some(message)
 }
 
 fn api_message(bytes: &[u8], is_json: bool) -> String {
@@ -1795,6 +1828,22 @@ fn random_uuid() -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cloudflare_block_page_reports_ray_and_ip() {
+        let page = br#"<!DOCTYPE html><title>Attention Required! | Cloudflare</title>
+<span class="cf-footer-item sm:block sm:mb-1">Cloudflare Ray ID: <strong class="font-semibold">abc123def</strong></span>
+<span class="hidden" id="cf-footer-ip">203.0.113.7</span>"#;
+        assert_eq!(
+            super::cloudflare_block_message(page, None).as_deref(),
+            Some("blocked by the site's Cloudflare firewall, Ray ID abc123def, client IP 203.0.113.7")
+        );
+        assert_eq!(
+            super::cloudflare_block_message(page, Some("ff00-FRA")).as_deref(),
+            Some("blocked by the site's Cloudflare firewall, Ray ID ff00-FRA, client IP 203.0.113.7")
+        );
+        assert_eq!(super::cloudflare_block_message(br#"{"message":"no"}"#, None), None);
+    }
+
     use super::*;
 
     #[test]
