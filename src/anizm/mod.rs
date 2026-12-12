@@ -29,8 +29,6 @@ use crate::http::{
 pub use endpoints::ENDPOINTS;
 
 const DEFAULT_BASE: &str = "https://anizm.net/";
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-    (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
 
 /// Errors produced by the Anizm client.
 #[derive(Debug, Error)]
@@ -207,7 +205,7 @@ impl AnizmClientBuilder {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
-            .user_agent(BROWSER_USER_AGENT)
+            .user_agent(crate::BROWSER_USER_AGENT)
             .build()?;
         Ok(AnizmClient {
             inner: Arc::new(Inner {

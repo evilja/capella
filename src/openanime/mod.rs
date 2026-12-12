@@ -386,16 +386,22 @@ impl OpenAnimeClientBuilder {
                 .unwrap_or_else(|| Url::parse(WATCH_TOGETHER).expect("valid Socket.IO URL")),
             "Watch Together",
         )?;
+        // OpenAnime's Cloudflare turns away requests that do not look like the
+        // site's own browser traffic (an "Attention Required" page on
+        // `session/init` before Vanguard is reached), and its owner asked for
+        // clients to present themselves as a browser on openani.me.
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
-            .user_agent(concat!("capella/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::BROWSER_USER_AGENT)
+            .default_headers(browser_headers())
             .build()?;
         let stream_http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(Duration::from_secs(20))
-            .user_agent(concat!("capella/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::BROWSER_USER_AGENT)
+            .default_headers(browser_headers())
             .build()?;
         Ok(OpenAnimeClient {
             inner: Arc::new(Inner {
@@ -411,6 +417,19 @@ impl OpenAnimeClientBuilder {
             }),
         })
     }
+}
+
+// The headers openani.me's own pages send with an API request. A request
+// that sets one of them itself (the realtime handshakes set `Origin`) keeps
+// its own value.
+fn browser_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, ORIGIN, REFERER};
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"));
+    headers.insert(ORIGIN, HeaderValue::from_static(WEBSITE_ORIGIN));
+    headers.insert(REFERER, HeaderValue::from_static("https://openani.me/"));
+    headers
 }
 
 /// Cloneable asynchronous OpenAnime API client.
