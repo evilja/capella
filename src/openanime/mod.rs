@@ -1630,8 +1630,10 @@ async fn decode_response(
 }
 
 // Cloudflare's block page is several kilobytes of HTML whose first 500
-// characters say nothing. What the site's owner needs to find and lift the
-// rule in Security -> Events is the Ray ID and the address Cloudflare saw.
+// characters say nothing. The Ray ID alone is enough for the site's owner to
+// find the event in Security -> Events. The page also prints the client IP it
+// saw, which is deliberately left out: this message reaches chat and logs, and
+// the caller's address is not something to publish there.
 fn cloudflare_block_message(bytes: &[u8], ray: Option<&str>) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     if !text.contains("Attention Required! | Cloudflare") && !text.contains("cf-error-details") {
@@ -1645,13 +1647,9 @@ fn cloudflare_block_message(bytes: &[u8], ray: Option<&str>) -> Option<String> {
     let ray = ray
         .map(|ray| ray.to_owned())
         .or_else(|| between("Cloudflare Ray ID: <strong class=\"font-semibold\">", "<"));
-    let ip = between("id=\"cf-footer-ip\">", "<");
     let mut message = "blocked by the site's Cloudflare firewall".to_owned();
     if let Some(ray) = ray {
         message.push_str(&format!(", Ray ID {ray}"));
-    }
-    if let Some(ip) = ip {
-        message.push_str(&format!(", client IP {ip}"));
     }
     Some(message)
 }
@@ -1854,17 +1852,17 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_block_page_reports_ray_and_ip() {
+    fn cloudflare_block_page_reports_ray_without_ip() {
         let page = br#"<!DOCTYPE html><title>Attention Required! | Cloudflare</title>
 <span class="cf-footer-item sm:block sm:mb-1">Cloudflare Ray ID: <strong class="font-semibold">abc123def</strong></span>
 <span class="hidden" id="cf-footer-ip">203.0.113.7</span>"#;
         assert_eq!(
             super::cloudflare_block_message(page, None).as_deref(),
-            Some("blocked by the site's Cloudflare firewall, Ray ID abc123def, client IP 203.0.113.7")
+            Some("blocked by the site's Cloudflare firewall, Ray ID abc123def")
         );
         assert_eq!(
             super::cloudflare_block_message(page, Some("ff00-FRA")).as_deref(),
-            Some("blocked by the site's Cloudflare firewall, Ray ID ff00-FRA, client IP 203.0.113.7")
+            Some("blocked by the site's Cloudflare firewall, Ray ID ff00-FRA")
         );
         assert_eq!(super::cloudflare_block_message(br#"{"message":"no"}"#, None), None);
     }
