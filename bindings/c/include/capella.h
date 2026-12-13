@@ -339,7 +339,7 @@ struct CapellaResult capella_client_resolve_mal_id(struct CapellaClient *client,
  * `{ "slug"?: string, "malId"?: number, "title"?: string,
  *    "season": number, "episode": number,
  *    "source": { "fansubSecureName": string, "contributors"?: string,
- *                "playerNumber": 1..13, "url": string, "extra"?: object } }`
+ *                "playerNumber": 1..11, "url": string, "extra"?: object } }`
  *
  * Supply either `slug` or `malId`. The result is JSON containing `anime` when
  * MAL resolution was used and the OpenAnime mutation `response`.

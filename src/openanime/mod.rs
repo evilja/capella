@@ -147,7 +147,17 @@ pub struct FansubUpdate {
     pub discord: Option<String>,
 }
 
+/// The highest player id openani.me's episode form offers.
+pub const MAX_PLAYER_NUMBER: u8 = 11;
+
 /// Stable player adapters identified by the OpenAnime publishing UI.
+///
+/// The numbers are the ids openani.me's own episode form sends (its player
+/// list runs OK=1, Sibnet=2, Tau=3, WolfStream=4, Aincrad=5, Google Drive=6,
+/// Videa=7, LuluStream=8, RubyVid=9, DailyMotion=10, Everything=11). They were
+/// once one higher here, which sent a Google Drive link as a Videa player and
+/// a LuluStream link as RubyVid: OpenAnime answered both with
+/// `400 Invalid link`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerProvider {
     GoogleDrive,
@@ -156,20 +166,19 @@ pub enum PlayerProvider {
     RubyVid,
     DailyMotion,
     Everything,
-    /// A deployment-specific OpenAnime adapter in the supported `1..=13`
-    /// range.
+    /// Any other OpenAnime adapter, by its id in the supported `1..=11` range.
     Adapter(u8),
 }
 
 impl PlayerProvider {
     pub fn number(self) -> u8 {
         match self {
-            Self::GoogleDrive => 7,
-            Self::Videa => 8,
-            Self::LuluStream => 9,
-            Self::RubyVid => 10,
-            Self::DailyMotion => 11,
-            Self::Everything => 12,
+            Self::GoogleDrive => 6,
+            Self::Videa => 7,
+            Self::LuluStream => 8,
+            Self::RubyVid => 9,
+            Self::DailyMotion => 10,
+            Self::Everything => 11,
             Self::Adapter(number) => number,
         }
     }
@@ -197,24 +206,28 @@ impl PlayerProvider {
     }
 }
 
-/// Resolution flags expected by adapters such as Google Drive.
+/// Resolution flags expected by the Google Drive adapter. These are the four
+/// openani.me's own form offers, and it ticks 1080p and 720p by default.
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Resolutions {
+    #[serde(rename = "2160p")]
+    pub p2160: bool,
     #[serde(rename = "1080p")]
     pub p1080: bool,
     #[serde(rename = "720p")]
     pub p720: bool,
-    #[serde(rename = "480p")]
-    pub p480: bool,
+    #[serde(rename = "360p")]
+    pub p360: bool,
 }
 
 impl Resolutions {
-    pub const fn new(p1080: bool, p720: bool, p480: bool) -> Self {
-        Self { p1080, p720, p480 }
+    pub const fn new(p2160: bool, p1080: bool, p720: bool, p360: bool) -> Self {
+        Self { p2160, p1080, p720, p360 }
     }
 
+    /// 1080p and 720p: what openani.me's form selects for a Google Drive link.
     pub const fn hd() -> Self {
-        Self::new(true, true, false)
+        Self::new(false, true, true, false)
     }
 }
 
@@ -230,9 +243,9 @@ pub struct Player {
 impl Player {
     pub fn new(provider: PlayerProvider, url: impl Into<String>) -> Result<Self, Error> {
         let number = provider.number();
-        if !(1..=13).contains(&number) {
+        if !(1..=MAX_PLAYER_NUMBER).contains(&number) {
             return Err(Error::InvalidInput(format!(
-                "player adapter must be in 1..=13, got {number}"
+                "player adapter must be in 1..={MAX_PLAYER_NUMBER}, got {number}"
             )));
         }
         let url = url.into();
@@ -1909,9 +1922,12 @@ mod tests {
 
         assert_eq!(value["fansubSecureName"], "capella-subs");
         assert_eq!(value["contributors"], "Translator / editor");
-        assert_eq!(value["player"]["number"], 7);
+        assert_eq!(value["player"]["number"], 6);
+        assert_eq!(value["player"]["extra"]["resolutions"]["2160p"], false);
         assert_eq!(value["player"]["extra"]["resolutions"]["1080p"], true);
-        assert_eq!(value["player"]["extra"]["resolutions"]["480p"], false);
+        assert_eq!(value["player"]["extra"]["resolutions"]["720p"], true);
+        assert_eq!(value["player"]["extra"]["resolutions"]["360p"], false);
+        assert!(value["player"]["extra"]["resolutions"].get("480p").is_none());
     }
 
     #[test]

@@ -55,13 +55,14 @@ require an ABI change:
   "source": {
     "fansubSecureName": "fansub-secure-name",
     "contributors": "Translator / editor",
-    "playerNumber": 7,
+    "playerNumber": 6,
     "url": "https://drive.google.com/file/d/example/view",
     "extra": {
       "resolutions": {
+        "2160p": false,
         "1080p": true,
         "720p": true,
-        "480p": false
+        "360p": false
       }
     }
   }

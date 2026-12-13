@@ -1022,7 +1022,7 @@ pub fn detect_player_provider(url: String) -> Option<u32> {
 
 fn episode_source(source: JsEpisodeSource) -> Result<EpisodeSource> {
     let player_number = u8::try_from(source.player_number)
-        .map_err(|_| Error::from_reason("playerNumber must be in 1..=13"))?;
+        .map_err(|_| Error::from_reason("playerNumber must be in 1..=11"))?;
     let mut player =
         Player::new(PlayerProvider::Adapter(player_number), source.url).map_err(binding_error)?;
     if let Some(extra) = source.extra_json {

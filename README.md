@@ -262,7 +262,7 @@ let response = client
 
 Other documented providers use `Player::new(PlayerProvider::LuluStream, url)`
 (or Videa, RubyVid, DailyMotion, and Everything). Deployment-specific adapter
-numbers remain available through `PlayerProvider::Adapter(1..=13)`, and
+numbers remain available through `PlayerProvider::Adapter(1..=11)`, and
 `Player::with_extra(serde_json::Value)` allows server fields added after this
 crate release.
 
