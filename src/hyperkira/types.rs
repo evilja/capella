@@ -3,6 +3,33 @@ use serde_json::Value;
 
 use super::defaults::*;
 
+// Akira has started answering its on/off switches (`comments_enabled` on every anime, episode and
+// comment page) as the strings "on" / "off" rather than JSON booleans. A strict `bool` made one
+// such field fail the whole response — every anime search came back undecodable — so the switches
+// read either form, plus 0/1 and the "true"/"false" strings, and reject anything else by name.
+fn on_off_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Switch {
+        Bool(bool),
+        Number(i64),
+        Text(String),
+    }
+    match Switch::deserialize(deserializer)? {
+        Switch::Bool(value) => Ok(value),
+        Switch::Number(value) => Ok(value != 0),
+        Switch::Text(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" | "enabled" => Ok(true),
+            "off" | "false" | "0" | "no" | "disabled" => Ok(false),
+            other => Err(D::Error::custom(format!("expected a boolean or \"on\"/\"off\", got {other:?}"))),
+        },
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthRead {
     pub status: String,
@@ -18,8 +45,10 @@ pub struct AnimeStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicSettingsRead {
+    #[serde(deserialize_with = "on_off_bool")]
     pub registration_enabled: bool,
     pub registration_mode: String,
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
 }
 
@@ -35,11 +64,13 @@ pub struct SiteSettingsUpdate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommentsSettingsRead {
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommentsSettingsUpdate {
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
 }
 
@@ -271,6 +302,7 @@ pub struct AnimeListItem {
     pub producer: Option<String>,
     pub season_label: Option<String>,
     pub demographic: Option<String>,
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
     pub tags: Vec<String>,
     pub community_rating: CommunityRating,
@@ -332,6 +364,7 @@ pub struct EpisodeRead {
     pub title: Option<String>,
     pub player_embed_url: Option<String>,
     pub goindex_url: Option<String>,
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
     pub released_at: Option<String>,
     pub links: Vec<EpisodeLinkRead>,
@@ -453,7 +486,7 @@ pub struct AnimeCreate {
     pub season_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub demographic: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_slug: Option<String>,
@@ -553,7 +586,7 @@ pub struct AnimeImportRequest {
     pub drive_index_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animecix_id: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
     #[serde(default)]
     pub skip_webhook: bool,
@@ -579,7 +612,7 @@ pub struct EpisodeCreate {
     pub player_embed_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goindex_url: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<String>,
@@ -1004,6 +1037,7 @@ pub struct CommentPage {
     pub size: i64,
     pub page_size: i64,
     pub pages: i64,
+    #[serde(deserialize_with = "on_off_bool")]
     pub comments_enabled: bool,
 }
 
@@ -1188,4 +1222,36 @@ pub struct ApiKeyRead {
     pub last_used_at: Option<String>,
     #[serde(default)]
     pub is_expired: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Probe {
+        #[serde(deserialize_with = "on_off_bool")]
+        flag: bool,
+    }
+
+    fn read(json: &str) -> Result<bool, serde_json::Error> {
+        serde_json::from_str::<Probe>(json).map(|probe| probe.flag)
+    }
+
+    #[test]
+    fn switches_read_booleans_and_on_off_strings() {
+        assert!(read(r#"{"flag":true}"#).unwrap());
+        assert!(!read(r#"{"flag":false}"#).unwrap());
+        assert!(read(r#"{"flag":"on"}"#).unwrap());
+        assert!(!read(r#"{"flag":"off"}"#).unwrap());
+        assert!(read(r#"{"flag":1}"#).unwrap());
+        assert!(read(r#"{"flag":"maybe"}"#).is_err());
+    }
+
+    #[test]
+    fn anime_list_item_with_string_comments_switch_decodes() {
+        let body = r#"{"items":[{"id":2,"slug":"rezero-kara-hajimeru-isekai-seikatsu-4th-season","title_tr":"Re:ZERO -Starting Life in Another World- Season 4","title_jp":"Re:ゼロから始める異世界生活 4th season","title_en":"Re:ZERO -Starting Life in Another World- Season 4","cover_image_url":"https://s4.anilist.co/x.jpg","trailer_url":null,"current_episode":11.0,"total_episodes":19,"status":"ongoing","mal_score":8.9,"age_rating":"R - 17+","episode_duration_minutes":23,"media_type":"TV","quality_badge":null,"producer":"White Fox","season_label":"Spring 2026","demographic":null,"comments_enabled":"on","tags":["Dram"],"community_rating":{"average":4.8,"count":4},"featured_order":1,"created_at":"2026-06-23T13:59:04.088751Z","updated_at":"2026-08-26T21:30:58.649540Z"}],"total":1,"page":1,"size":100,"page_size":100,"pages":1}"#;
+        let page: AnimePage = serde_json::from_str(body).unwrap();
+        assert!(page.items[0].comments_enabled);
+    }
 }
